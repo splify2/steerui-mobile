@@ -26,13 +26,23 @@ import java.util.Locale
 class MainActivity : ComponentActivity() {
     private val model by viewModels<MobileModel>()
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private val export = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) {
+        model.xs.finishExport(it)
+    }
+    private fun exportProfile(node: Node) {
+        model.xs.beginExport(node)
+        runCatching { export.launch("xsteer.txt") }.onFailure {
+            model.xs.finishExport(null)
+            model.notice("Не удалось открыть выбор файла")
+        }
+    }
     private val consent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == Activity.RESULT_OK) connect() else model.notice("Разрешение VPN не получено")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { Andromeda { SteerApp(model, ::prepareVpn) } }
+        setContent { Andromeda { SteerApp(model, ::prepareVpn, ::exportProfile) } }
     }
     override fun onStart() { super.onStart(); model.attach() }
     override fun onStop() { model.detach(); super.onStop() }
@@ -88,7 +98,7 @@ private fun ApplyPill(model: MobileModel) {
 }
 
 @Composable
-private fun SteerApp(model: MobileModel, connect: () -> Unit) {
+private fun SteerApp(model: MobileModel, connect: () -> Unit, export: (Node) -> Unit) {
     var page by rememberSaveable { mutableIntStateOf(0) }
     var dns by rememberSaveable { mutableStateOf(false) }
     var notice by remember { mutableStateOf("") }
@@ -106,8 +116,16 @@ private fun SteerApp(model: MobileModel, connect: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically) {
                 Label(if (page == 0) "SteerUI" else tabs[page].first, Modifier.weight(1f), type.title)
                 if (page == 0) Badge("Steer 2.6.0 RC") else {
-                    StatusDot(model.tunnel.ready, model.waiting)
-                    Hint(if (model.tunnel.ready) "VPN включён" else if (model.waiting) "Подключение" else "VPN выключен")
+                    val t = model.tunnel
+                    StatusDot(t.ready, t.started && t.terminal == null || model.waiting)
+                    Hint(when {
+                        t.terminal != null -> "Трафик остановлен"
+                        t.path?.fallback == true -> "Прямой выход"
+                        t.path?.outage == true -> "Нет связи с хабом"
+                        t.ready -> "VPN включён"
+                        t.started || model.waiting -> "Подключение"
+                        else -> "VPN выключен"
+                    })
                 }
             }
             when {
@@ -127,7 +145,7 @@ private fun SteerApp(model: MobileModel, connect: () -> Unit) {
         Divider()
         Navigation(page) { page = it }
     }
-    model.config.nodes.find { it.id == model.xs.details }?.let { XScreen(model, it) }
+    model.config.nodes.find { it.id == model.xs.details }?.let { XScreen(model, it, export) }
     if (dns) Dns(model) { dns = false }
 }
 
@@ -147,6 +165,9 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
     val preparing = m.waiting && m.refreshing != null
     val status = when {
         !m.available -> "Проверка VPN…"
+        t.terminal != null -> "Трафик остановлен"
+        t.path?.fallback == true -> "Трафик идёт напрямую"
+        t.path?.outage == true -> "Нет связи с хабом"
         t.ready -> "VPN подключён"
         preparing -> "Обновление списков"
         t.started || m.waiting -> "Подключение…"
@@ -169,6 +190,7 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
                 StatusDot(t.ready, t.started || m.waiting)
                 Label(status, style = type.verdict)
             }
+            t.terminal?.let { Label(it, ink = colors.dangerInk) }
             if (preparing) Hint(m.config.byId[m.refreshing]?.name.orEmpty())
             if (current != null || t.started) {
                 Row(Modifier.fillMaxWidth().tap {
@@ -198,10 +220,12 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
         if (current?.xs == true) {
             Row(horizontalArrangement = Arrangement.spacedBy(An.inline)) {
                 Button("Профиль", Modifier.weight(1f), Tone.Secondary, R.drawable.an_nodes) { m.xs.open(current) }
-                if (t.started && profile?.version == 2)
+                if (t.started && t.terminal == null)
                     Button("Перестроить", Modifier.weight(1f), Tone.Secondary, R.drawable.an_refresh, click = m::rebuild)
             }
         }
+        if (t.started && current?.xs == false)
+            Button("Перестроить путь", Modifier.fillMaxWidth(), Tone.Secondary, R.drawable.an_refresh, click = m::rebuild)
         Card {
             Heading("Трафик за сеанс")
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -217,7 +241,7 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
         Column(verticalArrangement = Arrangement.spacedBy(An.row)) {
             ListRow("Правила · ${m.config.rules.size}", "По умолчанию — ${actions[m.config.fallback]}",
                 click = rules) { Glyph(R.drawable.an_right) }
-            ListRow("DNS через узел", m.config.dns, click = dns) { Glyph(R.drawable.an_right) }
+            ListRow(if (t.path?.fallback == true) "DNS напрямую" else "DNS через узел", m.config.dns, click = dns) { Glyph(R.drawable.an_right) }
         }
     }
 }

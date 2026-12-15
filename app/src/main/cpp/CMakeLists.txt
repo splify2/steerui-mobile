@@ -29,7 +29,7 @@ foreach(F pxwire pxsub pxdial pxtrojan pxss pxsocks pxhttp pxvmess)
 endforeach()
 
 list(APPEND INCLUDES "${STEER}/src/proto/hysteria2")
-foreach(F hy2wire hy2sub hy2dial hy2conn)
+foreach(F hy2wire hy2sub hy2dial)
     list(APPEND SOURCES "${STEER}/src/proto/hysteria2/${F}.c")
 endforeach()
 find_package(Threads REQUIRED)
@@ -88,7 +88,11 @@ set_source_files_properties("${XS}/xsinvite.c" PROPERTIES
 # Only the two file-based provisioning entry points need a RAM output stream.
 set_source_files_properties("${XS}/xsbootstrap.c" "${XS}/xsservice.c" PROPERTIES
     COMPILE_OPTIONS "-include;${CMAKE_CURRENT_LIST_DIR}/xs_io.h")
-add_library(steerui SHARED pin.c xs_profile.c xs_router.c xs_run.c bridge.c router.c policy.c endpoint.c probe.c ${SOURCES} ${WOLF_FILES})
+# These units include the archived sources to access worker-owned state.
+list(REMOVE_ITEM SOURCES "${STEER}/src/proto/transport/trxmux.c" "${XS}/xsclient.c")
+add_library(steerui SHARED trace.c xmux_mobile.c hy_mobile.c xs_mobile.c pin.c ip_frag.c
+    xs_profile.c xs_router.c xs_run.c bridge.c router.c policy.c endpoint.c probe.c
+    ${SOURCES} ${WOLF_FILES})
 target_include_directories(steerui PRIVATE ${INCLUDES} "${STEER}/build/wolfssl" "${wolfssl_SOURCE_DIR}" ${NG_INCLUDES})
 target_compile_definitions(steerui PRIVATE HAVE_CONFIG_H NGTCP2_STATICLIB WOLFSSL_USER_SETTINGS HAVE_ARGON2
     STEER_DEFAULT_PLATFORM=android STEER_XS_QUIC STEER_VERSION="${MOBILE_STEER_VERSION}")
@@ -110,14 +114,18 @@ foreach(callback stack_loop_watch stack_sess_ready stack_sess_rx stack_sess_room
     target_link_options(steerui PRIVATE "-Wl,--wrap=${callback}")
 endforeach()
 
+foreach(callback tun_read_packet tun_write_ip tun_write_ctl tls13_handshake_auth getaddrinfo tr_dial)
+    target_link_options(steerui PRIVATE "-Wl,--wrap=${callback}")
+endforeach()
 if(STEER_HOST_TESTS AND NOT ANDROID)
+    target_compile_definitions(steerui PRIVATE STEER_HOST_TESTS)
     find_package(OpenSSL REQUIRED)
     target_link_libraries(steerui PRIVATE OpenSSL::SSL)
-    target_sources(steerui PRIVATE "${STEER}/../tests/fixture.c" "${STEER}/../tests/tls_peer.c")
+    target_sources(steerui PRIVATE "${STEER}/../tests/idle.c" "${STEER}/../tests/fixture.c" "${STEER}/../tests/tls_peer.c")
     target_link_options(steerui PRIVATE -Wl,--wrap=setsockopt -Wl,--wrap=tls_cert_roots)
-    target_link_options(steerui PRIVATE -Wl,--wrap=tr_dial -Wl,--wrap=tr_dial_udp -Wl,--wrap=send -Wl,--wrap=recv)
+    target_link_options(steerui PRIVATE -Wl,--wrap=tr_dial_udp -Wl,--wrap=send -Wl,--wrap=recv)
     target_sources(steerui PRIVATE "${STEER}/../tests/xs_fixture.c")
-    foreach(callback http_get_prepared socket connect xs_tcp_profile xs_session_start xs_session_stop
+    foreach(callback clock_gettime http_get_prepared socket connect xs_quic_profile xs_tcp_profile xs_session_start xs_session_stop
                      xs_session_send xs_session_recv xp_dial xp_probe)
         target_link_options(steerui PRIVATE "-Wl,--wrap=${callback}")
     endforeach()

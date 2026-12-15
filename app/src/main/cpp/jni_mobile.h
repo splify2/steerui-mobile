@@ -7,3 +7,4 @@ char *utf8(JNIEnv *, jbyteArray);
 jbyteArray bytes(JNIEnv *, const char *);
 int prepare_vpn(JNIEnv *, jobject, jbyteArray policy, jbyteArray dns);
 extern atomic_int running;
+char *configure_profile(const char *profile, const char *transport, const char *choice);

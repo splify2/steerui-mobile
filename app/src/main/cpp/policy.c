@@ -1,5 +1,6 @@
 #include "dnsd_int.h"
 #include "mobile.h"
+#include "monotime.h"
 #include "srs.h"
 #include <pthread.h>
 #include <ctype.h>
@@ -58,9 +59,7 @@ static struct answer *slot(const uint8_t *ip, int len) {
 }
 
 static time_t seconds(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec;
+    return steer_boot_ms()/1000;
 }
 
 static void learn(const void *ip, int len, const char *name, unsigned ttl) {

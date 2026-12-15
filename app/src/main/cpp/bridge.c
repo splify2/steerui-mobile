@@ -212,3 +212,7 @@ done:
     free(file);
     return result;
 }
+
+JNIEXPORT void JNICALL JNI(networkChanged)(JNIEnv *env, jclass cls) {
+    router_network_changed();
+}

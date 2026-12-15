@@ -47,13 +47,16 @@ internal fun Nodes(m: MobileModel) {
                 Hint("xsteer 1 и 2 · VLESS · Hysteria2 · Trojan · Shadowsocks · VMess · SOCKS5")
             }
         } else item {
+            if (m.tunnel.started && (m.tunnel.path != null || visible.any { it.xs }))
+                Hint("Смена профиля xsteer перезапустит VPN. Защита ненадолго прервётся")
             Hint(if (visible.isEmpty()) "Узлы не найдены" else if (visible.any { it.xs }) "Замер xsteer — в профиле" else "Замер проверяет HTTPS через видимые узлы",
                 Modifier.padding(vertical = 8.dp))
         }
         items(visible, key = { it.id }) { node ->
             val selected = node.id == c.selected
             if (node.xs) {
-                val status = m.xs.profiles[node.id].status(node)
+                val status = (if (m.tunnel.active == node.id) "Активен · " else "") +
+                    m.xs.profiles[node.id].status(node)
                 ListRow(node.title, (if (selected) "Выбран · " else "") + status, selected = selected,
                     click = {
                         if (m.xs.profiles[node.id]?.usable == true)

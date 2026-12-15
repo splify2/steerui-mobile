@@ -62,13 +62,29 @@ JNIEXPORT void JNICALL Java_Smoke_packets(JNIEnv *env, jclass cls) {
 // Replace only the endpoint TCP and UDP sockets. All SOCKS5, DNS, policy,
 // counters and TUN paths remain the production implementations.
 static int testing_tls;
+extern atomic_int idle_fixture;
+int idle_dial(void);
 static int control[2], relay[2], direct[2];
 int __wrap_tr_dial(const char *host, uint16_t port, int timeout_s) {
+    if (idle_fixture) {
+        assert(!strcmp(host,"idle.invalid") && port==443);
+        return idle_dial();
+    }
     assert(!strcmp(host, "h.example") && port == 1080);
     if (!testing_tls) assert(!mobile_protect(NULL, control[0]));
     return control[0];
 }
 int __wrap_tr_dial_udp(const char *host, uint16_t port) {
+    if (port == 1246) {
+        assert(!strcmp(host,"2001:db8::1"));
+        assert(!mobile_protect(NULL,control[0]));
+        return control[0];
+    }
+    if (port == 53) {
+        assert(!strcmp(host,"1.1.1.1"));
+        assert(!mobile_protect(NULL,relay[0]));
+        return relay[0];
+    }
     if (port == 1234) {
         assert(!strcmp(host, "192.0.2.128"));
         assert(!mobile_protect(NULL, direct[0]));
@@ -123,11 +139,16 @@ JNIEXPORT void JNICALL Java_Smoke_dns(JNIEnv *env, jclass cls) {
 // The offline fixture has only anonymous socket pairs. Use read/write
 // for these descriptors in sandboxes without send/recv syscalls.
 ssize_t __wrap_send(int fd, const void *buf, size_t n, int flags) {
-    assert(testing_tls || fd==control[0] || fd==relay[0] || fd==direct[0]);
+    assert(idle_fixture || testing_tls || fd==control[0] || fd==relay[0] || fd==direct[0]);
+    if (idle_fixture) {
+        struct iovec vec={(void *)buf,n};
+        struct msghdr msg={.msg_iov=&vec,.msg_iovlen=1};
+        return sendmsg(fd,&msg,flags);
+    }
     return write(fd,buf,n);
 }
 ssize_t __wrap_recv(int fd, void *buf, size_t n, int flags) {
-    assert(testing_tls || fd==control[0] || fd==relay[0] || fd==direct[0]);
+    assert(idle_fixture || testing_tls || fd==control[0] || fd==relay[0] || fd==direct[0]);
     if (flags & MSG_DONTWAIT) assert(!fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_NONBLOCK));
     return read(fd,buf,n);
 }
@@ -185,7 +206,7 @@ JNIEXPORT void JNICALL Java_Smoke_tcp(JNIEnv *env, jclass cls) {
 int __real_setsockopt(int, int, int, const void *, socklen_t);
 int __wrap_setsockopt(int fd, int level, int name, const void *value, socklen_t size) {
     // Overall test timeout is enforced by host.sh.
-    if (testing_tls && level==SOL_SOCKET && (name==SO_RCVTIMEO || name==SO_SNDTIMEO)) return 0;
+    if ((idle_fixture || testing_tls) && level==SOL_SOCKET && (name==SO_RCVTIMEO || name==SO_SNDTIMEO)) return 0;
     return __real_setsockopt(fd,level,name,value,size);
 }
 const char *__wrap_tls_cert_roots(void) { return getenv("TEST_ROOT"); }
@@ -272,6 +293,32 @@ JNIEXPORT jint JNICALL Java_XSteer_directSocket(JNIEnv *env,jclass cls) {
     assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,direct));
     return direct[0];
 }
+JNIEXPORT jint JNICALL Java_XSteer_dnsSocket(JNIEnv *env,jclass cls) {
+    assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,relay));
+    return relay[0];
+}
+JNIEXPORT jint JNICALL Java_XSteer_ipv6Socket(JNIEnv *env,jclass cls) {
+    assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,control));
+    return control[0];
+}
+void xs_ipv6_exchange(void) {
+    exchange(control[1],(uint8_t *)"ping",4,(uint8_t *)"pong",4);
+}
+void xs_dns_exchange(void) {
+    exchange(relay[1],(uint8_t *)"ping",4,(uint8_t *)"pong",4);
+}
 void xs_direct_exchange(void) {
     exchange(direct[1],(uint8_t *)"ping",4,(uint8_t *)"pong",4);
+}
+
+JNIEXPORT void JNICALL Java_Smoke_expectNetworkReset(JNIEnv *env,jclass cls) {
+    struct pollfd event={pair[1],POLLIN};
+    uint8_t pkt[1600];
+    for (int i=0;i<8;i++) {
+        assert(poll(&event,1,3000)==1);
+        ssize_t n=read(pair[1],pkt,sizeof pkt);
+        assert(n>0);
+        if (n>=40 && pkt[9]==6 && (pkt[33]&TCP_RST)) return;
+    }
+    assert(!"old TCP not reset on network change");
 }

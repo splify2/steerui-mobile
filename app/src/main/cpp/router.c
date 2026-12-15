@@ -1,4 +1,5 @@
 #include "mobile.h"
+#include "trace.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/tcp.h>
@@ -12,6 +13,14 @@ atomic_llong uploaded, downloaded, blocked;
 static pthread_mutex_t nodes = PTHREAD_MUTEX_INITIALIZER;
 static struct endpoint *current;
 static int inloop, direct_only;
+static atomic_uint network_epoch;
+static _Thread_local unsigned worker_epoch;
+
+void router_network_changed(void) {
+    atomic_fetch_add(&network_epoch,1);
+    xm_network_changed();
+    stack_nodes_changed();
+}
 static _Thread_local int direct_ep = -1;
 
 // QUIC callbacks pass the address of hy straight back to stack_sess_*.
@@ -21,14 +30,17 @@ struct session {
     struct endpoint *node;
     const struct dialer_ops *ops;
     void *inner;
-    struct flow_key key;
+    struct flow_key key, original;
+    unsigned epoch;
     int udp, fd, connecting, failed;
     uint8_t *pending;
     size_t off, len;
 };
 
 static int filter(void *ctx, const struct flow_key *key, int udp) {
-    if (lookup(key) != BLOCK) return 0;
+    enum action act=lookup(key);
+    trace_route(key,act);
+    if (act != BLOCK) return 0;
     atomic_fetch_add(&blocked, 1);
     return -1;
 }
@@ -54,9 +66,13 @@ static void finish(void *p) {
 
 static int open_flow(const void *ctx, void *p, const struct flow_key *key, int udp) {
     struct session *s = p;
-    s->key = *key;
+    s->original = s->key = *key;
+    s->epoch = atomic_load(&network_epoch);
     s->udp = udp;
-    if (direct_only) return 0; // the packet router already classified this flow
+    if (direct_only) {
+        if (key->dport==53) dns_target(&s->key);
+        return 0;
+    }
     switch (lookup(key)) {
     case DIRECT: return 0;
     case PROXY: break;
@@ -77,7 +93,7 @@ static int open_flow(const void *ctx, void *p, const struct flow_key *key, int u
 static int stale(const void *ctx, const void *p) {
     const struct session *s = p;
     pthread_mutex_lock(&nodes);
-    int expired = s->node && s->node != current;
+    int expired = (s->node && s->node != current) || s->epoch!=atomic_load(&network_epoch);
     pthread_mutex_unlock(&nodes);
     return expired;
 }
@@ -106,7 +122,7 @@ static int direct_async(struct session *s) {
     return 0;
 }
 
-static int dial(const void *ctx, void *p, int timeout) {
+static int connect_flow(const void *ctx, void *p, int timeout) {
     struct session *s = p;
     if (s->node) return s->ops->connect(s->node->dial.ctx, s->inner, timeout);
     if (inloop) return direct_async(s);
@@ -114,6 +130,16 @@ static int dial(const void *ctx, void *p, int timeout) {
     if (!inet_ntop(s->key.v6 ? AF_INET6 : AF_INET, flow_dst_bytes(&s->key), ip, sizeof ip)) return -1;
     s->fd = s->udp ? tr_dial_udp(ip, s->key.dport) : tr_dial(ip, s->key.dport, timeout);
     return s->fd < 0 ? -1 : 0;
+}
+
+static int dial(const void *ctx, void *p, int timeout) {
+    struct session *s=p;
+    trace_dial_id=trace_id(&s->original);
+    trace_stage(trace_dial_id,"Установщик · начало");
+    int rc=connect_flow(ctx,p,timeout);
+    trace_stage(trace_dial_id,rc?"Транспорт · ошибка":inloop?"Открытие QUIC":"Транспорт · готово");
+    trace_dial_id=0;
+    return rc;
 }
 
 static int fd_of(const void *p) {
@@ -202,7 +228,11 @@ static int send_data(const void *ctx, void *p, const struct flow_key *key, int u
         }
         rc = s->ops->send(s->node->dial.ctx, s->inner, &s->key, udp, d, n);
     }
-    if (rc == SEND_OK) atomic_fetch_add(&uploaded, payload);
+    if (rc == SEND_OK) {
+        atomic_fetch_add(&uploaded, payload);
+        if (!direct_only) trace_route(&s->original,s->inner?PROXY:DIRECT);
+        if (payload) trace_sent(&s->original);
+    }
     return rc;
 }
 static int read_data(void *p, uint8_t *buf, size_t cap, const uint8_t **data, size_t *got) {
@@ -221,18 +251,21 @@ static int read_data(void *p, uint8_t *buf, size_t cap, const uint8_t **data, si
     return -1;
 }
 
-struct sink { dialer_emit_fn emit; void *arg; int dns; };
+struct sink { dialer_emit_fn emit; void *arg; int dns; const struct flow_key *key; };
 static int receive(void *arg, const uint8_t *data, size_t n) {
     struct sink *sink = arg;
     if (sink->dns) dns_learn(data, n);
     int rc = sink->emit(sink->arg, data, n);
-    if (!rc) atomic_fetch_add(&downloaded, n);
+    if (!rc) {
+        atomic_fetch_add(&downloaded, n);
+        if (n) trace_result(sink->key,0);
+    }
     return rc;
 }
 static int deliver(const void *ctx, void *p, int udp, const uint8_t *d, size_t n,
                    dialer_emit_fn emit, void *arg) {
     struct session *s = p;
-    struct sink sink = {emit, arg, udp && s->key.dport == 53};
+    struct sink sink = {emit, arg, udp && s->key.dport == 53,&s->original};
     return s->inner ? s->ops->deliver(s->node->dial.ctx, s->inner, udp, d, n, receive, &sink)
                     : receive(&sink, d, n);
 }
@@ -240,9 +273,15 @@ static int deliver(const void *ctx, void *p, int udp, const uint8_t *d, size_t n
 static void loop_start(int id, int total) {
     direct_ep = epoll_create1(EPOLL_CLOEXEC);
     if (direct_ep >= 0 && stack_loop_watch(direct_ep)) { close(direct_ep); direct_ep = -1; }
+    worker_epoch=atomic_load(&network_epoch);
     hy2c_loop_start(id, total);
 }
 static void loop_poll(int ready) {
+    unsigned epoch=atomic_load(&network_epoch);
+    if (epoch!=worker_epoch) {
+        worker_epoch=epoch;
+        hy_network_changed();
+    }
     hy2c_loop_poll(ready);
     if (!ready || direct_ep < 0) return;
     struct epoll_event events[64];

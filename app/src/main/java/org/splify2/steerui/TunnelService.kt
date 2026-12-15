@@ -4,9 +4,13 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Handler
 import android.os.IBinder
@@ -14,6 +18,7 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.Process
 import android.system.Os
 import android.util.Log
@@ -26,6 +31,7 @@ internal const val STOP = 3
 internal const val FAILURE = 4
 internal const val REBUILD = 5
 internal const val REFRESH = 6
+internal const val OPTIONS = 7
 internal const val CONTROL = "org.splify2.steerui.CONTROL"
 private const val DISCONNECT = "org.splify2.steerui.DISCONNECT"
 private const val CHANNEL = "tunnel"
@@ -38,14 +44,60 @@ class TunnelService : VpnService() {
     private var active = ""
     private var policy = ""
     @Volatile private var activeXs: Node? = null
+    // Owned by the serial worker. A second tap can precede the UI update.
+    private var appliedXs: Node? = null
     @Volatile private var store: ProfileStore? = null
     private var generation = 0
+    private var terminalError: String? = null
     private var watching = false
+    private val route = DefaultNetwork()
+    @Volatile private var trace = false
+    private var screenWatching = false
+    private val screen = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = traceContext()
+    }
+    private fun traceContext() {
+        Core.traceContext(trace, route.kind(), getSystemService(PowerManager::class.java)?.isInteractive == true)
+    }
+
+    private fun setTrace(enable: Boolean) {
+        if (trace == enable) return
+        trace = enable
+        if (enable) {
+            synchronized(log) { log.clear() }
+            screenWatching = runCatching {
+                registerReceiver(screen, IntentFilter(Intent.ACTION_SCREEN_ON).apply {
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                })
+            }.isSuccess
+        } else if (screenWatching) {
+            unregisterReceiver(screen)
+            screenWatching = false
+        }
+        traceContext()
+    }
+
     private val network = object : ConnectivityManager.NetworkCallback() {
-        private var previous: Network? = null
-        override fun onAvailable(network: Network) {
-            if (previous != null && previous != network && !stopping) rebuild()
-            previous = network
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (stopping || terminalError != null) return
+            val vpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            val kind = when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 1
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 3
+                else -> 4
+            }
+            val first = route.kind() == 0
+            val changed = route.available(network.networkHandle, kind, vpn)
+            if (trace && !vpn && (first || changed)) traceContext()
+            if (changed) rebuild()
+        }
+
+        override fun onLost(network: Network) {
+            val previous = route.kind()
+            route.lost(network.networkHandle)
+            if (trace && previous != route.kind()) traceContext()
         }
     }
     private var client: Messenger? = null
@@ -58,8 +110,21 @@ class TunnelService : VpnService() {
         when (msg.what) {
             STATUS -> snapshot()
             STOP -> if (started) shutdown()
-            SWITCH -> if (started && !stopping) switchNode()
-            REBUILD -> if (activeXs != null && !stopping) rebuild()
+            SWITCH -> if (started && !stopping && terminalError == null) switchNode()
+            REBUILD -> if (started && !stopping && terminalError == null) rebuild()
+            OPTIONS -> if (started && !stopping) {
+                setTrace(msg.data.getBoolean("trace"))
+                activeXs?.let { xs ->
+                    if (xs.id == msg.data.getString("id")) {
+                        val direct = msg.data.getBoolean("direct")
+                        Core.xsFallback(direct)
+                        activeXs = xs.copy(onFail = if (direct) "direct" else "drop")
+                        updateNotification()
+                        record(if (direct) "При отказе xsteer разрешён прямой выход" else "При отказе xsteer трафик блокируется")
+                    }
+                }
+                snapshot()
+            }
             REFRESH -> if (activeXs != null && !stopping) switches.execute { Core.xsRefresh() }
         }
         true
@@ -74,19 +139,24 @@ class TunnelService : VpnService() {
 
     private fun snapshot() {
         val values = if (started) Core.stats() else LongArray(4)
+        if (started && trace) Core.traceRead()?.decodeToString()?.lineSequence()
+            ?.filter { it.isNotEmpty() }?.forEach(::record)
         val reply = Message.obtain(null, STATUS)
         reply.data.apply {
             putBoolean("started", started)
             putLongArray("stats", values)
             putString("active", active)
             putString("policy", policy)
+            putString("terminal", terminalError)
+            putBoolean("trace", trace)
             activeXs?.let { node ->
-                val xs = LongArray(8)
+                val xs = LongArray(18)
                 putStringArray("path", Core.xsStats(xs))
                 putLongArray("xs", xs)
                 putInt("generation", generation)
                 putString("transport", node.xsTransport)
                 putString("choice", node.xsChoice)
+                putString("on_fail", node.onFail)
             }
             if (started) putStringArrayList("log", synchronized(log) { ArrayList(log) })
         }
@@ -107,7 +177,7 @@ class TunnelService : VpnService() {
         pipe[1].use { Os.dup2(it.fileDescriptor, 2) }
         thread(name = "steer-log", isDaemon = true) {
             ParcelFileDescriptor.AutoCloseInputStream(pipe[0]).bufferedReader().useLines {
-                lines -> lines.forEach(::record)
+                lines -> lines.forEach { line -> synchronized(log) { if (!trace) record(line) } }
             }
         }
     }
@@ -139,6 +209,7 @@ class TunnelService : VpnService() {
                 try {
                     val config = Settings.read(this)
                     val node = requireNotNull(config.node)
+                    main.post { if (!stopping) setTrace(config.trace) }
                     if (node.xs) runXs(config, node) else {
                         captureStderr()
                         val device = establish(config, node, null)
@@ -178,16 +249,37 @@ class TunnelService : VpnService() {
             policy = config.fingerprint
             if (!stopping) {
                 startForeground(1, notification(node.title))
-                if (profile?.version == 2) {
-                    watching = runCatching {
-                        getSystemService(ConnectivityManager::class.java)!!
-                            .registerDefaultNetworkCallback(network, main)
-                    }.isSuccess
-                }
+                watching = runCatching {
+                    getSystemService(ConnectivityManager::class.java)!!
+                        .registerDefaultNetworkCallback(network, main)
+                }.isSuccess
+                if (!watching) record("Android не сообщает о смене сети")
                 snapshot()
             }
         }
         return device
+    }
+
+    fun pathChanged() {
+        main.post {
+            if (!stopping && terminalError == null) {
+                updateNotification()
+                snapshot()
+            }
+        }
+    }
+
+    private fun updateNotification() {
+        val node = activeXs ?: return
+        val values = LongArray(18)
+        Core.xsStats(values)
+        val label = when {
+            terminalError != null -> "Трафик остановлен"
+            values[17] != 0L -> "Нет связи с хабом · прямой выход"
+            values[16] != 0L -> "Нет связи с хабом · блокировка"
+            else -> node.title
+        }
+        startForeground(1, notification(label))
     }
 
     // Called by the profile worker. Never forward the buffer over Messenger.
@@ -203,6 +295,7 @@ class TunnelService : VpnService() {
 
     private fun runXs(config: Settings, node: Node) {
         activeXs = node
+        Core.xsFallback(node.onFail == "direct")
         val vault = node.vault(this)
         store = vault
         val (info, configured) = vault.read().secret { data ->
@@ -224,8 +317,8 @@ class TunnelService : VpnService() {
         }
         main.post {
             when {
-                rc == 3 -> fail("Доступ к xsteer отозван", node.id)
                 stopping -> finishService()
+                rc == 3 -> fail("Доступ к xsteer отозван", node.id)
                 rc == 2 -> fail("Проверьте профиль и срок сертификата xsteer")
                 else -> fail("Соединение xsteer прервано")
             }
@@ -234,7 +327,8 @@ class TunnelService : VpnService() {
 
     private fun rebuild() {
         switches.execute {
-            val ok = Core.xsNetworkChanged()
+            Core.networkChanged()
+            val ok = activeXs == null || Core.xsNetworkChanged()
             main.post { record(if (ok) "Перестраиваем путь" else "Путь пока недоступен") }
         }
     }
@@ -242,12 +336,14 @@ class TunnelService : VpnService() {
     private fun switchNode() {
         switches.execute {
             val node = runCatching { Settings.read(this).node }.getOrNull()
-            val xs = activeXs
+            val xs = appliedXs ?: activeXs
             val ok = runCatching {
                 when {
                     node == null -> false
                     xs == null -> !node.xs && Core.change(node.link.toByteArray())
-                    node.id != xs.id || node.xsTransport != xs.xsTransport -> false
+                    node.id != xs.id -> false
+                    node.xsTransport != xs.xsTransport ->
+                        Core.xsReconfigure(node.xsTransport.toByteArray(), node.xsChoice.choiceBytes())
                     node.xsChoice == xs.xsChoice -> true
                     else -> {
                         val choice = node.xsChoice.ifEmpty {
@@ -255,23 +351,29 @@ class TunnelService : VpnService() {
                             // the latest verified catalogue before a live switch.
                             node.vault(this).read().secret { data ->
                                 node.configure(data).secret { profile ->
-                                    describeProfile(profile).nodes.first { it.selected }.name
+                                    describeProfile(profile).nodes.firstOrNull { it.selected }?.name.orEmpty()
                                 }
                             }
                         }
-                        Core.xsSelect(choice.toByteArray())
+                        // The previous transport may still be shutting down.
+                        choice.isNotEmpty() && Core.xsSelect(choice.toByteArray()) ||
+                            Core.xsReconfigure(node.xsTransport.toByteArray(), node.xsChoice.choiceBytes())
                     }
                 }
             }.getOrDefault(false)
+            if (ok && node?.xs == true) appliedXs = node
             main.post {
+                if (stopping || terminalError != null) return@post
                 if (ok && node != null) {
-                    if (node.xs) activeXs = node
+                    if (node.xs) activeXs = node.copy(onFail = activeXs?.onFail ?: node.onFail)
                     active = node.id
-                    startForeground(1, notification(node.title))
+                    if (node.xs) updateNotification() else startForeground(1, notification(node.title))
                     record("Узел изменён")
                 } else {
                     send(Message.obtain(null, FAILURE).apply {
-                        data.putString("error", "Для смены узла переподключите VPN")
+                        data.putString("id", activeXs?.id)
+                        data.putString("error", if (activeXs == null) "Для смены узла переподключите VPN"
+                            else "Не удалось сменить путь. Проверьте ноду и транспорт")
                     })
                 }
                 snapshot()
@@ -283,9 +385,16 @@ class TunnelService : VpnService() {
         record(reason)
         send(Message.obtain(null, FAILURE).apply {
             data.putString("error", reason)
+            data.putString("id", activeXs?.id)
             data.putString("revoked", revoked)
         })
-        finishService()
+        // Closing Android's last TUN descriptor restores the system
+        // default route. A fatal xsteer error must not do that silently.
+        if (activeXs != null && tun != null && !stopping) {
+            terminalError = reason
+            startForeground(1, notification("Трафик остановлен · $reason"))
+            snapshot()
+        } else finishService()
     }
 
     override fun onRevoke() { main.post { shutdown() } }
@@ -298,11 +407,12 @@ class TunnelService : VpnService() {
     private fun shutdown() {
         if (stopping) return
         stopping = true
-        if (activeXs == null) finishService() else Core.xsStop()
+        if (activeXs == null || terminalError != null) finishService() else Core.xsStop()
     }
 
     private fun finishService() {
         stopping = true
+        if (screenWatching) runCatching { unregisterReceiver(screen) }
         if (watching) runCatching {
             getSystemService(ConnectivityManager::class.java)!!.unregisterNetworkCallback(network)
         }

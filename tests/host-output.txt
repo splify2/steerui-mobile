@@ -1,8 +1,11 @@
-Steer 957f38d3 · 463 files OK
+Steer d628cfab · 464 files OK
 -- Configuring done (0.2s)
 -- Generating done (0.0s)
 -- Build files have been written to: ../steerui-mobile/build/host
 [ 16%] Built target ngtcp2_android
+[ 16%] Building C object CMakeFiles/steerui.dir../steerui-mobile/tests/xs_fixture.c.o
+[ 17%] Building C object CMakeFiles/steerui.dir../steerui-mobile/tests/fixture.c.o
+[ 18%] Linking C shared library libsteerui.so
 [100%] Built target steerui
 Certificate request self-signature ok
 subject=CN = peer.test
@@ -24,6 +27,8 @@ shadowsocks  OK
 vmess n OK
 socks  OK
 JNI UTF-8 / Base64 / malformed input OK
+Switch plan / live exit / multiple profiles / regular nodes / pending rules OK
+Default network / duplicate / VPN ignored / Wi-Fi -> cellular -> Wi-Fi OK
 CIDR / DNS rules / 204 validation OK
 SOCKS5 CONNECT / TLS 1.3 / HTTPS 204 accepted, 302 rejected OK
 steer[info] tunnel: Android -> SteerUI Mobile
@@ -32,6 +37,7 @@ steer[info] tunnel: раздача пакетов ядром недоступн�
 steer[info] tunnel: запасных сессий к узлу: 0 (STEER_TUN_SPARES)
 SOCKS5 DNS / A record -> direct UDP / protect callbacks / counters OK
 TCP SYN-ACK / SACK / reordered payload / SOCKS5 CONNECT round trip OK
+Network change resets old TCP / anonymous TUN -> DNS, transport, response, RST / opt out OK
 stack_run_fd / IPv4 TCP RST / IPv6 UDP ICMP / change OK
 WARNING: A restricted method in java.lang.System has been called
 WARNING: java.lang.System::loadLibrary has been called by org.splify2.steerui.Core in an unnamed module (file:../steerui-mobile/build/host/)
@@ -45,6 +51,8 @@ shadowsocks  OK
 vmess n OK
 socks  OK
 JNI UTF-8 / Base64 / malformed input OK
+Switch plan / live exit / multiple profiles / regular nodes / pending rules OK
+Default network / duplicate / VPN ignored / Wi-Fi -> cellular -> Wi-Fi OK
 CIDR / DNS rules / 204 validation OK
 steer[info] tunnel: Android -> SteerUI Mobile
 steer[info] tunnel: Android: потоков 2 из 2 запрошенных (рабочих; пакеты раздаёт читатель TUN)
@@ -56,11 +64,28 @@ WARNING: java.lang.System::loadLibrary has been called by org.splify2.steerui.Co
 WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
 WARNING: Restricted methods will be blocked in a future release unless native access is enabled
 
+steer[info] tunnel: Android -> SteerUI Mobile
+steer[info] tunnel: Android: потоков 2 из 2 запрошенных (рабочих; пакеты раздаёт читатель TUN)
+steer[info] tunnel: раздача пакетов ядром недоступна: устройство дал хост, очередь у него одна — раздаёт читатель
+steer[info] tunnel: запасных сессий к узлу: 0 (STEER_TUN_SPARES)
+XHTTP request 1 sleep 0s dials 1 pings 0
+XHTTP request 2 sleep 2s dials 1 pings 0
+XHTTP request 3 sleep 35s dials 1 pings 1
+XHTTP request 4 sleep 35s dials 2 pings 2
+XHTTP request 5 sleep 0s dials 3 pings 2
+VLESS XHTTP / warm 2s / suspend 35s PING+ACK / lost PING redial / network flush + trace OK
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::loadLibrary has been called by org.splify2.steerui.Core in an unnamed module (file:../steerui-mobile/build/host/)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
 xs2 Go vectors / PIN / wrong PIN / tampering / xs:// OK
 AES-GCM / atomic replacement / tamper rejection / revocation tombstone OK
 Packet split / list ports / RST / DNS NAT + learning / IPv6 direct + block OK
+ICMP + quoted errors / GRE / ESP / split TCP / fragmented DNS NAT / overlap rejection / drop + direct + recovery OK
 заявка ожидает одобрения на хабе
 заявка ожидает одобрения на хабе
+Separate profile keys / explicit export v1 + v2 / pending denial / IPv4-only core OK
 Настройка отклонена. Проверьте приглашение, PIN и сертификат.
 Настройка отклонена. Проверьте приглашение, PIN и сертификат.
 Bootstrap POST / pending / same-key approval / Device / signed certificate OK
@@ -70,8 +95,13 @@ steer[info] xsteer: подключаюсь к хабу в режиме пото�
 steer[info] tunnel: Android: потоков 2 из 2 запрошенных (рабочих; пакеты раздаёт читатель TUN)
 steer[info] tunnel: раздача пакетов ядром недоступна: устройство дал хост, очередь у него одна — раздаёт читатель
 steer[info] tunnel: запасных сессий к узлу: 0 (STEER_TUN_SPARES)
-Active xsteer + stack_run_fd / protected direct UDP / block OK
+Active xsteer + stack_run_fd / protected DNS + reverse NAT / IPv4 + IPv6 UDP / block / trace OK
 steer[info] xsteer: подключаюсь к хабу в режиме потока
+steer[info] xsteer: подключаюсь к хабу в режиме потока
+steer[info] xsteer: подключаюсь к хабу в режиме потока
+steer[info] xsteer: подключаюсь к хабу в режиме потока
+steer[info] xsteer: подключаюсь к хабу в режиме потока
+Live TCP -> QUIC -> auto -> TCP / latest renewed profile / same TUN / outage state OK
 xs_run_fd_ex / protect refusal / selection / network / XSU2 renewal / signed XSR2 revocation 3 OK
 WARNING: A restricted method in java.lang.System has been called
 WARNING: java.lang.System::loadLibrary has been called by org.splify2.steerui.Core in an unnamed module (file:../steerui-mobile/build/host/)
@@ -81,8 +111,10 @@ WARNING: Restricted methods will be blocked in a future release unless native ac
 xs2 Go vectors / PIN / wrong PIN / tampering / xs:// OK
 AES-GCM / atomic replacement / tamper rejection / revocation tombstone OK
 Packet split / list ports / RST / DNS NAT + learning / IPv6 direct + block OK
+ICMP + quoted errors / GRE / ESP / split TCP / fragmented DNS NAT / overlap rejection / drop + direct + recovery OK
 заявка ожидает одобрения на хабе
 заявка ожидает одобрения на хабе
+Separate profile keys / explicit export v1 + v2 / pending denial / IPv4-only core OK
 Настройка отклонена. Проверьте приглашение, PIN и сертификат.
 Настройка отклонена. Проверьте приглашение, PIN и сертификат.
 Bootstrap POST / pending / same-key approval / Device / signed certificate OK
@@ -92,6 +124,34 @@ steer[info] xsteer: подключаюсь к хабу в режиме пото�
 steer[info] tunnel: Android: потоков 2 из 2 запрошенных (рабочих; пакеты раздаёт читатель TUN)
 steer[info] tunnel: раздача пакетов ядром недоступна: устройство дал хост, очередь у него одна — раздаёт читатель
 steer[info] tunnel: запасных сессий к узлу: 0 (STEER_TUN_SPARES)
-Active xsteer + stack_run_fd / protected direct UDP / block OK
+Active xsteer + stack_run_fd / protected DNS + reverse NAT / IPv4 + IPv6 UDP / block / trace OK
 steer[info] xsteer: подключаюсь к хабу в режиме потока
+steer[info] xsteer: подключаюсь к хабу в режиме потока
+steer[info] xsteer: подключаюсь к хабу в режиме потока
+steer[info] xsteer: подключаюсь к хабу в режиме потока
+steer[info] xsteer: подключаюсь к хабу в режиме потока
+Live TCP -> QUIC -> auto -> TCP / latest renewed profile / same TUN / outage state OK
 xs_run_fd_ex / protect refusal / selection / network / XSU2 renewal / stop 0 OK
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::loadLibrary has been called by org.splify2.steerui.Core in an unnamed module (file:../steerui-mobile/build/host/)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+xs2 Go vectors / PIN / wrong PIN / tampering / xs:// OK
+AES-GCM / atomic replacement / tamper rejection / revocation tombstone OK
+Packet split / list ports / RST / DNS NAT + learning / IPv6 direct + block OK
+ICMP + quoted errors / GRE / ESP / split TCP / fragmented DNS NAT / overlap rejection / drop + direct + recovery OK
+заявка ожидает одобрения на хабе
+заявка ожидает одобрения на хабе
+Separate profile keys / explicit export v1 + v2 / pending denial / IPv4-only core OK
+Настройка отклонена. Проверьте приглашение, PIN и сертификат.
+Настройка отклонена. Проверьте приглашение, PIN и сертификат.
+Bootstrap POST / pending / same-key approval / Device / signed certificate OK
+Signed XSN5 / UTF-8 / node / country / auto / transport / probe API OK
+steer[info] tunnel: Android -> SteerUI Mobile
+steer[info] xsteer: подключаюсь к хабу в режиме потока
+steer[info] xsteer: подключаюсь к хабу в режиме потока
+steer[info] tunnel: Android: потоков 2 из 2 запрошенных (рабочих; пакеты раздаёт читатель TUN)
+steer[info] tunnel: раздача пакетов ядром недоступна: устройство дал хост, очередь у него одна — раздаёт читатель
+steer[info] tunnel: запасных сессий к узлу: 0 (STEER_TUN_SPARES)
+Legacy xsteer path rebuild on same TUN OK

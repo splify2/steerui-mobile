@@ -29,7 +29,7 @@ import java.net.InetAddress
 internal data class Tunnel(
     val started: Boolean = false, val ready: Boolean = false, val active: String = "",
     val policy: String = "", val up: Long = 0, val down: Long = 0, val blocked: Long = 0,
-    val path: XPath? = null
+    val path: XPath? = null, val terminal: String? = null
 )
 internal data class Installed(val id: String, val label: String)
 
@@ -59,8 +59,9 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
         !node.xs || xs.profiles[node.id]?.let { it.usable && it.supports(node) } == true
     } == true
     val pending get() = tunnel.started && tunnel.active.isNotEmpty() &&
-        (config.selected != tunnel.active || config.fingerprint != tunnel.policy ||
-            tunnel.path?.let { it.transport != config.node?.xsTransport || it.choice != config.node?.xsChoice } == true)
+        (tunnel.terminal != null && canConnect || config.selected != tunnel.active || config.fingerprint != tunnel.policy ||
+            tunnel.path?.let { it.transport != config.node?.xsTransport || it.choice != config.node?.xsChoice ||
+                it.onFail != config.node?.onFail } == true)
     private var service: Messenger? = null
     private var bound = false
     private var polling: Job? = null
@@ -74,23 +75,35 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                 val s = data.getLongArray("stats") ?: return@Handler true
                 val previous = tunnel
                 tunnel = Tunnel(data.getBoolean("started"), s[0] == 1L, data.getString("active").orEmpty(),
-                    data.getString("policy").orEmpty(), s[1], s[2], s[3], XPath.from(data))
+                    data.getString("policy").orEmpty(), s[1], s[2], s[3], XPath.from(data), data.getString("terminal"))
                 if (tunnel.path != null && (previous.active != tunnel.active ||
                     previous.path?.generation != tunnel.path?.generation))
                     config.nodes.find { it.id == tunnel.active }?.let(xs::load)
+                val path = tunnel.path
+                if (path?.error != null && (previous.active != tunnel.active || previous.path?.error != path.error))
+                    xs.errors[tunnel.active] = path.error
+                tunnel.terminal?.let { xs.errors[tunnel.active] = it }
                 if (tunnel.started) {
                     starting?.cancel()
                     waiting = false
+                    // A settings write may have finished while the UI was unbound.
+                    if (loaded && !saving && tunnel.active.isNotEmpty()) {
+                        val changed = config.nodes.find { it.id == tunnel.active && it.xs && path != null &&
+                            it.onFail != path.onFail }
+                        if (changed != null || data.getBoolean("trace") != config.trace)
+                            options(config.trace, changed)
+                    }
                 }
                 data.getStringArrayList("log")?.let { logs = it }
                 available = true
-                if (reconnecting && !tunnel.started) {
+                if (reconnecting && !tunnel.started && !saving) {
                     reconnecting = false
                     start()
                 }
             }
             FAILURE -> {
                 val text = data.getString("error").orEmpty()
+                data.getString("id")?.let { xs.errors[it] = text }
                 data.getString("revoked")?.let(xs::revoked)
                 notice(text)
                 logs = logs.takeLast(199) + text
@@ -140,11 +153,24 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                         xs.profiles.remove(node.id)
                         withContext(Dispatchers.IO) { runCatching { node.erase(app) } }
                     }
+                    val current = value.nodes.find { it.xs && it.id == tunnel.active }
+                    val changed = current != null && saved.nodes.find { it.id == current.id }?.onFail != current.onFail
+                    if (tunnel.started && (changed || saved.trace != value.trace))
+                        options(value.trace, current?.takeIf { changed })
                     saved = value
-                    if (switch && tunnel.started && value.node?.let {
-                        if (it.xs) it.id == tunnel.active && it.xsTransport == tunnel.path?.transport && canConnect
-                        else tunnel.ready && tunnel.path == null
-                    } == true) request(SWITCH)
+                    val target = value.node
+                    if (switch && tunnel.started && tunnel.active.isNotEmpty() && target != null &&
+                        target == config.node && canConnect) {
+                        when (TunnelSwitch.plan(tunnel.active, tunnel.path != null, target.id, target.xs,
+                                tunnel.terminal != null, tunnel.policy == value.fingerprint)) {
+                            TunnelSwitch.LIVE -> request(SWITCH)
+                            TunnelSwitch.RESTART -> if (!reconnecting) {
+                                reconnecting = true
+                                request(STOP)
+                            }
+                            TunnelSwitch.MANUAL -> Unit
+                        }
+                    }
                 } else {
                     notice("Ошибка записи настроек")
                     if (config === value) {
@@ -171,7 +197,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
         polling = viewModelScope.launch {
             while (true) {
                 delay(1000)
-                if (tunnel.started || waiting || !available) request(STATUS)
+                if (tunnel.started || waiting || !available || reconnecting) request(STATUS)
             }
         }
     }
@@ -187,6 +213,19 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
     private fun request(code: Int) {
         runCatching { service?.send(Message.obtain(null, code).apply { replyTo = responses }) }
             .onFailure { available = false }
+    }
+
+    private fun options(trace: Boolean, node: Node?) {
+        runCatching {
+            service?.send(Message.obtain(null, OPTIONS).apply {
+                replyTo = responses
+                data.putBoolean("trace", trace)
+                if (node != null) {
+                    data.putString("id", node.id)
+                    data.putBoolean("direct", node.onFail == "direct")
+                }
+            })
+        }.onFailure { available = false }
     }
 
     fun refresh(list: Destination) {

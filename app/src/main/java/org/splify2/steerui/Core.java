@@ -11,6 +11,9 @@ public final class Core {
     public static native long probe(byte[] url, byte[] ipv4);
     public static native int run(Object vpn, int fd, byte[] url, byte[] policy, byte[] dns);
     public static native boolean change(byte[] url);
+    public static native void networkChanged();
+    public static native void traceContext(boolean enabled, int network, boolean screen);
+    public static native byte[] traceRead();
     public static native long[] stats();
 
     // All profile buffers contain secrets. Never use them as a node URL or IPC payload.
@@ -23,9 +26,13 @@ public final class Core {
     public static native long[] xsProbe(byte[] configured, byte[] choice);
     public static native int xsRun(Object vpn, int fd, byte[] configured, byte[] policy, byte[] dns);
     public static native boolean xsSelect(byte[] choice);
+    public static native boolean xsReconfigure(byte[] mode, byte[] choice);
+    public static native void xsFallback(boolean enabled);
+    public static native byte[] xsExport(byte[] profile);
     public static native boolean xsNetworkChanged();
     public static native boolean xsRefresh();
     public static native void xsStop();
-    /** Returns exit and entry. Fills up, QUIC, kbps, RTT, expiry, MTU, delivery target, serial. */
+    /** Returns exit and entry. Fills up, QUIC, kbps, RTT, expiry, MTU, delivery target, serial.
+     * Optional tail: drops, resets, queue us, recovered, datagrams, TX, RX, error, outage, direct. */
     public static native String[] xsStats(long[] values);
 }

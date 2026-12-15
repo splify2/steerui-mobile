@@ -18,7 +18,7 @@ internal fun Dns(m: MobileModel, dismiss: () -> Unit) {
     }) {
         Field("IPv4 резолвера", dns, error = !valid, mono = true) { dns = it.trim() }
         SegmentedControl(listOf("1.1.1.1", "8.8.8.8", "9.9.9.9").associateWith { it }, dns) { dns = it }
-        Hint("Порт 53 всегда идёт через узел. Для обычного DNS нужна поддержка UDP")
+        Hint("Порт 53 идёт через узел. При прямом выходе из-за сбоя xsteer DNS тоже идёт напрямую")
         Divider()
         Heading("Доменные правила")
         Hint("Steer помнит адреса A и AAAA из ответов UDP до конца TTL, максимум час. Для общего IP важен последний ответ")
@@ -31,6 +31,13 @@ internal fun Journal(m: MobileModel) {
     LazyColumn(contentPadding = PaddingValues(bottom = 16.dp)) {
         item {
             Card {
+                Heading("Настройки журнала")
+                Switch("Замер первого запроса", m.config.trace, enabled = !m.saving) {
+                    m.update(m.config.copy(trace = it))
+                }
+                Hint("Первый ответ и повторы после паузы от 25 с. Без имён, адресов и ключей")
+                if (m.config.trace) Hint("Время в мс. t учитывает сон, u — время бодрствования. Номер связывает этапы потока")
+                Divider()
                 Heading("События Steer")
                 Hint("Последние 200 строк, новые сверху. Тег в logcat — Steer")
                 if (m.logs.isEmpty()) Hint("События появятся после подключения")

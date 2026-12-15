@@ -18,15 +18,23 @@ public class XSteer {
     static native byte[] exportDevice(byte[] profile);
     static native void routes();
     static native int tun();
+    static native int quicAttempts();
+    static byte[] legacy;
     static native int directSocket();
+    static native int dnsSocket();
+    static native void fallbackDns();
+    static native int ipv6Socket();
+    static native void ipv6Packet();
     static native void directPacket();
-    static int allowed;
+    static volatile int allowed;
     static final long now = Instant.now().getEpochSecond();
     static final byte[] ca = {48, 0};
     static KeyPair root, issuer;
     static byte[] catalog, pub;
     static ProfileStore store;
     static final AtomicInteger protects = new AtomicInteger(), saves = new AtomicInteger();
+    static final AtomicInteger events = new AtomicInteger();
+    public void pathChanged() { events.incrementAndGet(); }
     public boolean protect(int fd) { protects.incrementAndGet(); return fd==allowed; }
     public boolean saveProfile(byte[] data) {
         if (!store.saveProfile(data)) return false;
@@ -107,10 +115,14 @@ public class XSteer {
             link[120] ^= 1;
             assert !vector(link, bytes(code));
         }
-        byte[] legacy = Core.xsImport(bytes("xs://6Gtidge6FqhO_0LhrAWpRiyYaKdLZF_gib_HePLC9GU@203.0.113.7:443"
+        legacy = Core.xsImport(bytes("xs://6Gtidge6FqhO_0LhrAWpRiyYaKdLZF_gib_HePLC9GU@203.0.113.7:443"
             + "?pk=QYkH5bWOsEOCgIMldHPATSG7yvNyJ8st7o_HMelWKxs&ip=10.77.0.2/24#Узел"), null, false);
         assert legacy != null && Core.xsInfo(legacy)[2]==1 && Core.xsInfo(legacy)[4]==0;
         assert Core.xsConfigure(legacy, bytes("tcp"), null)!=null;
+        byte[] link = Core.xsExport(legacy);
+        assert text(link).startsWith("xs://") && Arrays.equals(Core.xsExport(Core.xsImport(link,null,false)),link);
+        assert Core.xsInfo(bytes(text(legacy).replace("10.77.0.2/24","fd00::2/128")))==null;
+        assert Core.xsInfo(bytes(text(legacy).replaceAll("AllowedIPs = .*","AllowedIPs = ::/0")))==null;
         assert Core.xsConfigure(legacy, bytes("quic"), null)==null;
         assert Core.xsImport(bytes("xs://bad"), null, false)==null;
         System.out.println("xs2 Go vectors / PIN / wrong PIN / tampering / xs:// OK");
@@ -134,7 +146,12 @@ public class XSteer {
         try { store.read(); throw new AssertionError(); } catch (GeneralSecurityException expected) {}
         store.save(marker);
         assert !store.saveProfile(new byte[131073]) && Arrays.equals(store.read(),marker);
+        ProfileStore second = new ProfileStore(dir.toFile(), "b".repeat(64), kg.generateKey());
+        second.save(legacy);
+        assert Arrays.equals(second.read(),legacy) && Arrays.equals(store.read(),marker);
         store.revoke();
+        assert Arrays.equals(second.read(),legacy);
+        second.delete();
         assert store.read().length==0;
         store.delete();
         assert !Files.exists(file) && !Files.exists(dir.resolve("xs-"+id+".new"));
@@ -150,6 +167,7 @@ public class XSteer {
             .put((byte)0x70).put(new byte[3]).putShort((short)ca.length).put(ca).put(catalog)));
         byte[] pending = Core.xsImport(bootstrap(), null, false);
         assert pending!=null && Core.xsInfo(pending)[3]==0;
+        assert Core.xsExport(pending)==null;
         store.save(pending);
         assert Arrays.equals(pending, Core.xsImport(store.read(),null,true));
         pub=publicKey();
@@ -158,6 +176,10 @@ public class XSteer {
         byte[] approved=Core.xsImport(store.read(),null,true);
         assert approved!=null && Core.xsInfo(approved)[0]==0x0a4d0009L && Core.xsInfo(approved)[3]==now+50000;
         byte[] device=exportDevice(approved);
+        byte[] exported=Core.xsExport(approved);
+        assert text(exported).startsWith("xs2://2/") && Arrays.equals(Core.xsImport(exported,null,false),approved);
+        assert !Arrays.equals(exported,device);
+        System.out.println("Separate profile keys / explicit export v1 + v2 / pending denial / IPv4-only core OK");
         assert Core.xsImport(device,bytes("wrong"),false)==null;
         byte[] data=Core.xsImport(device,null,false);
         assert Arrays.equals(data,approved);
@@ -197,19 +219,63 @@ public class XSteer {
         vault(dir);
         routes();
         System.out.println("Packet split / list ports / RST / DNS NAT + learning / IPv6 direct + block OK");
+        System.out.println("ICMP + quoted errors / GRE / ESP / split TCP / fragmented DNS NAT / overlap rejection / drop + direct + recovery OK");
         byte[] profile=provision();
         assert !Core.xsRefresh() && !Core.xsNetworkChanged() && !Core.xsSelect(bytes("FR"));
         int fd=tun();
-        allowed=directSocket();
+        if (args.length>1 && args[1].equals("legacy")) {
+            AtomicInteger status=new AtomicInteger(-1);
+            Thread t=new Thread(() -> status.set(Core.xsRun(new XSteer(),fd,legacy,bytes("proxy"),bytes("1.1.1.1"))));
+            t.setDaemon(true);
+            t.start();
+            long[] v=new long[18];
+            waitFor(() -> { Core.xsStats(v); return v[16]==1; });
+            assert v[15]==2 && v[17]==0;
+            assert !Core.xsReconfigure(bytes("quic"),null);
+            int attempts=protects.get();
+            Core.networkChanged();
+            assert Core.xsNetworkChanged();
+            waitFor(() -> protects.get()>attempts);
+            Core.xsStop();
+            t.join(5000);
+            assert status.get()==0;
+            System.out.println("Legacy xsteer path rebuild on same TUN OK");
+            store.delete();
+            Files.delete(dir);
+            return;
+        }
+        allowed=dnsSocket();
         AtomicInteger rc=new AtomicInteger(-1);
-        Thread t=new Thread(() -> rc.set(Core.xsRun(new XSteer(),fd,profile,bytes("proxy\ndirect list udp/1234\n+ cidr 192.0.2.0/24 -\nblock cidr 192.0.2.0/24"),bytes("1.1.1.1"))));
+        Thread t=new Thread(() -> rc.set(Core.xsRun(new XSteer(),fd,profile,
+            bytes("proxy\ndirect list udp/1234\n+ cidr 192.0.2.0/24 -\nblock cidr 192.0.2.0/24\ndirect cidr 2001:db8::/32"),
+            bytes("1.1.1.1"))));
         t.setDaemon(true);
         t.start();
         long[] stats = new long[8];
         waitFor(() -> Core.xsStats(stats)[0].equals("a.lab.xst"));
         assert stats[4]==now+50000 && protects.get()>0;
+        long[] extended=new long[18];
+        Core.xsStats(extended);
+        assert extended[15]==2 && extended[16]==1 && extended[17]==0;
+        waitFor(() -> events.get()>0);
+        Core.xsFallback(true);
+        Core.xsStats(extended);
+        assert extended[17]==1;
+        Core.traceContext(true,1,true);
+        fallbackDns();
+        allowed=ipv6Socket();
+        ipv6Packet();
+        String trace=text(Core.traceRead());
+        assert trace.contains("Ответ DNS") && trace.contains("Напрямую") && trace.contains("Блок") : trace;
+        assert !trace.contains("9.9.9.9") && !trace.contains("db8") && !trace.contains("ping");
+        Core.traceContext(false,1,true);
+        Core.xsFallback(false);
+        Core.xsStats(extended);
+        assert extended[17]==0;
+        allowed=directSocket();
         directPacket();
-        System.out.println("Active xsteer + stack_run_fd / protected direct UDP / block OK");
+        allowed=-1;
+        System.out.println("Active xsteer + stack_run_fd / protected DNS + reverse NAT / IPv4 + IPv6 UDP / block / trace OK");
         assert Core.xsNetworkChanged() && !Core.xsSelect(bytes("ZZ")) && Core.xsSelect(bytes("FR"));
         waitFor(() -> saves.get()>0);
         assert text(store.read()).contains("Endpoint = b.lab.xst");
@@ -219,6 +285,19 @@ public class XSteer {
         waitFor(() -> saves.get()>before);
         assert Core.xsInfo(store.read())[3]==now+70000;
         waitFor(() -> Core.xsStats(stats)[0].equals("b.lab.xst") && stats[4]==now+70000);
+        assert !Core.xsReconfigure(bytes("quic"),bytes("DE"));
+        assert !Core.xsReconfigure(bytes("bad"),null);
+        assert Core.xsReconfigure(bytes("quic"),bytes("FR"));
+        waitFor(() -> quicAttempts()>0);
+        int q=quicAttempts();
+        assert Core.xsReconfigure(bytes("auto"),null);
+        waitFor(() -> quicAttempts()>q);
+        assert Core.xsReconfigure(bytes("tcp"),bytes("DE"));
+        waitFor(() -> Core.xsStats(stats)[0].equals("a.lab.xst") && stats[4]==now+70000);
+        assert t.isAlive();
+        assert Core.xsSelect(bytes("FR"));
+        waitFor(() -> Core.xsStats(stats)[0].equals("b.lab.xst"));
+        System.out.println("Live TCP -> QUIC -> auto -> TCP / latest renewed profile / same TUN / outage state OK");
         if (args.length>1) Core.xsStop();
         else {
             byte[] bad=update(true);

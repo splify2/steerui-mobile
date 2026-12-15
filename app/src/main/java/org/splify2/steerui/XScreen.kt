@@ -67,14 +67,27 @@ internal fun XSummary(m: MobileModel, node: Node, profile: XProfile?) {
             style = type.small, ink = if (expired) colors.dangerInk else colors.secondary)
     }
     if (profile?.full == false && profile.usable) Hint("Только сети из профиля")
+    if (profile?.usable == true) {
+        Hint("xsteer поддерживает только IPv4. Для IPv6 доступны TCP и UDP по правилу «Напрямую», остальное блокируется")
+        val actual = m.tunnel.path.takeIf { m.tunnel.active == node.id }
+        if (actual?.fallback == true)
+            Label("Нет связи с хабом. TCP, UDP и DNS идут напрямую", ink = colors.dangerInk)
+        else if ((actual?.onFail ?: node.onFail) == "direct")
+            Label("При отказе разрешён прямой выход", ink = colors.warnInk)
+        else if (actual?.outage == true) Label("Трафик через хаб остановлен", ink = colors.warnInk)
+    }
 }
 
 @Composable
-internal fun XScreen(m: MobileModel, node: Node) {
+internal fun XScreen(m: MobileModel, node: Node, export: (Node) -> Unit) {
     val x = m.xs
     val info = x.profiles[node.id]
     val active = m.tunnel.active == node.id
+    val path = m.tunnel.path.takeIf { active }
     val version2 = info?.version == 2
+    var warnDirect by remember(node.id) { mutableStateOf(false) }
+    var warnExport by remember(node.id) { mutableStateOf(false) }
+    val error = x.errors[node.id]
     val nodes = info?.nodes.orEmpty()
     val compatible = nodes.filter { it.supports(node.xsTransport) }
     val countries = compatible.map { it.country }.filter { it.isNotEmpty() }.distinct().sorted()
@@ -89,17 +102,18 @@ internal fun XScreen(m: MobileModel, node: Node) {
             info == null -> Skeleton()
             info.revoked -> {
                 Label("Доступ отозван", style = type.verdict, ink = colors.dangerInk)
-                Hint("VPN отключён. Запросите новое приглашение у провайдера")
+                Hint(if (active) "Трафик остановлен. Выберите другой профиль или отключите VPN"
+                    else "Запросите новое приглашение у провайдера")
             }
             info.invalid -> {
                 Heading("Профиль недоступен")
                 Hint("Проверьте дату устройства или импортируйте новое приглашение")
             }
             info.pending -> {
-                Heading("Ждём одобрения")
+                Heading("Bootstrap · ждём одобрения")
                 Hint("Провайдер должен принять заявку. Ключ уже сохранён")
                 Hint("Проверяем каждые 10 секунд, пока окно открыто")
-                if (x.approvalError) Label("Нет ответа. Заявка сохранена", ink = colors.dangerInk)
+                if (error != null) Label(error, ink = colors.dangerInk)
                 Button(if (x.checking == node.id) "Проверка…" else "Проверить сейчас",
                     Modifier.fillMaxWidth(), enabled = x.checking.isEmpty()) { x.enroll(node) }
                 LaunchedEffect(node.id) {
@@ -114,19 +128,55 @@ internal fun XScreen(m: MobileModel, node: Node) {
                     Column(verticalArrangement = Arrangement.spacedBy(An.row)) {
                         Hint("${node.protocol} · ${info.status(node)}")
                         XSummary(m, node, info)
-                        if (info.usable && m.config.selected != node.id)
-                            Button("Выбрать профиль", Modifier.fillMaxWidth()) { x.choose(node) }
-                        if (active && version2) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(An.inline)) {
-                                Button("Перестроить", Modifier.weight(1f), Tone.Secondary) {
-                                    m.rebuild()
-                                    feedback = "Перестраиваем путь…"
-                                }
-                                Button("Обновить", Modifier.weight(1f), Tone.Secondary) {
-                                    m.refreshProfile()
-                                    feedback = "Запросили обновление профиля"
+                        if (info.usable && m.config.selected != node.id) {
+                            if (m.tunnel.started && !active) Hint("Смена профиля перезапустит VPN")
+                            Button("Выбрать профиль", Modifier.fillMaxWidth(), enabled = info.supports(node)) {
+                                m.update(m.config.copy(selected = node.id), switch = true)
+                            }
+                        }
+                        if (version2) Hint(if (node.bootstrap) "Bootstrap · доступ одобрен"
+                            else "Сертификат устройства получен")
+                        if (active && m.tunnel.terminal == null) {
+                            Heading("Путь")
+                            if (path == null || !m.tunnel.ready) {
+                                Hint(if (path?.outage == true) "Повторяем подключение" else "Подключаемся…")
+                            } else {
+                                val exit = path.exit.ifBlank { "Хаб" }
+                                val entry = path.entry.ifBlank { exit }
+                                Code(if (entry == exit) exit else "$entry → $exit")
+                                Hint("MTU ${path.mtu} · " + if (path.datagrams) "Поток и датаграммы" else "Поток")
+                                Hint("↑ ${amount(path.tx)} · ↓ ${amount(path.rx)}")
+                                if (path.target > 0) Hint("Целевая скорость · ${rate(path.target)}")
+                                Hint("Потери · ${path.dropped}   Обрывы · ${path.resets}")
+                                if (version2) {
+                                    Hint("Очередь · ${latency(path.queue)}   Восстановлено · ${path.recovered}")
+                                    if (path.serial > 0) Hint("Каталог № ${path.serial}")
                                 }
                             }
+                            Button("Перестроить путь", Modifier.fillMaxWidth(), Tone.Secondary,
+                                R.drawable.an_refresh) {
+                                m.rebuild()
+                                feedback = "Перестраиваем путь…"
+                            }
+                            if (version2) Button("Обновить профиль", Modifier.fillMaxWidth(), Tone.Secondary) {
+                                m.refreshProfile()
+                                feedback = "Запросили обновление профиля"
+                            }
+                        }
+                        if (error != null) {
+                            Heading("Последняя ошибка")
+                            Label(error, style = type.small, ink = colors.dangerInk)
+                        }
+                        if (info.usable) {
+                            Divider()
+                            Heading("Если хаб недоступен")
+                            SegmentedControl(mapOf("drop" to "Блокировать", "direct" to "Напрямую"), node.onFail) {
+                                if (it != node.onFail) {
+                                    if (it == "direct") warnDirect = true else x.onFail(node, false)
+                                }
+                            }
+                            if (node.onFail == "direct")
+                                Hint("При сбое новые TCP, UDP и DNS пойдут без туннеля")
                         }
                         if (feedback.isNotEmpty()) Hint(feedback)
                         if (version2) {
@@ -136,9 +186,9 @@ internal fun XScreen(m: MobileModel, node: Node) {
                                     (it.name == node.xsChoice || it.country == node.xsChoice) }
                                 x.choose(node, if (keep) node.xsChoice else "", mode)
                             }
-                            if (active && m.tunnel.path?.transport != node.xsTransport)
-                                Hint("Переподключите VPN для смены транспорта")
-                            Heading("Выход")
+                            if (active && path?.transport != node.xsTransport)
+                                Hint("Смена транспорта…")
+                            Heading("Выход · ${nodes.size}")
                             ListRow("Авто", "По нагрузке и задержке", selected = node.xsChoice.isEmpty(),
                                 click = { x.choose(node, "") })
                             if (countries.isNotEmpty())
@@ -188,7 +238,27 @@ internal fun XScreen(m: MobileModel, node: Node) {
                             else "${latency(value.rtt)} · ${rate(value.kbps)}")
                     }
                 }
+                if (info.usable) item {
+                    Button("Экспорт профиля", Modifier.fillMaxWidth(), Tone.Secondary) { warnExport = true }
+                }
             }
         }
+    }
+    if (warnDirect) Sheet("Разрешить прямой выход?", { warnDirect = false }, "Разрешить",
+        danger = true, save = {
+            warnDirect = false
+            x.onFail(node, true)
+        }) {
+        Label("При отказе хаба сайты увидят ваш IP. TCP, UDP и DNS пойдут через сеть оператора без защиты xsteer",
+            ink = colors.dangerInk)
+        Hint("Явные блокировки и ограничения сетей профиля сохранятся")
+    }
+    if (warnExport) Sheet("Экспорт профиля", { warnExport = false }, "Выбрать файл",
+        danger = true, secure = true, save = {
+            warnExport = false
+            export(node)
+        }) {
+        Label("В файле будет ссылка с приватным ключом без PIN", ink = colors.dangerInk)
+        Hint("Кто получит файл, сможет подключиться от вашего имени. Храните его в безопасном месте")
     }
 }

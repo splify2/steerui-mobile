@@ -7,6 +7,7 @@
 #include "httpc.h"
 #include "xsinvite.h"
 #include "xsmesh.h"
+#include "xsquic.h"
 #include "reality.h"
 #include <arpa/inet.h>
 #include <assert.h>
@@ -81,6 +82,15 @@ int __wrap_connect(int fd,const struct sockaddr *addr,socklen_t len) {
     assert(offline && addr->sa_family==AF_INET);
     return 0;
 }
+static atomic_int quic;
+int __wrap_xs_quic_profile(const struct xs_conf *c, struct qc_cfg *q, int *dg) {
+    assert(!strcmp(c->trust.expected,"b.lab.xst"));
+    atomic_fetch_add(&quic,1);
+    return -1;
+}
+JNIEXPORT jint JNICALL Java_XSteer_quicAttempts(JNIEnv *env,jclass cls) {
+    return atomic_load(&quic);
+}
 int __wrap_xs_tcp_profile(const struct xs_conf *c,int fd) { return fd; }
 
 int __wrap_xs_session_start(struct xs_session *s,int fd,const struct xs_conf *c,
@@ -136,11 +146,121 @@ static int packet(int fd,uint8_t *buf) {
     return n;
 }
 
+static void quiet(int fd) {
+    struct pollfd event={fd,POLLIN};
+    assert(poll(&event,1,40)==0);
+}
+
+static void split(int fd,const uint8_t *ip,size_t len,int boundary) {
+    uint8_t pkt[1600];
+    assert(len>20+boundary && len<256 && !(boundary%8));
+    memcpy(pkt,ip,20);
+    pkt[2]=0;
+    pkt[3]=len-boundary;
+    pkt[6]=0;
+    pkt[7]=boundary/8;
+    memcpy(pkt+20,ip+20+boundary,len-20-boundary);
+    assert(write(fd,pkt,len-boundary)==len-boundary);
+    pkt[3]=20+boundary;
+    pkt[6]=32;
+    pkt[7]=0;
+    memcpy(pkt+20,ip+20,boundary);
+    assert(write(fd,pkt,20+boundary)==20+boundary);
+}
+
+static void l3(int *t,int *d,int *x,struct packet_router *r) {
+    uint8_t ip[1600]={0x45,0,0,32,1,3,0,0,64,1}, buf[1600];
+    uint32_t local=r->local, remote=inet_addr("192.0.2.9");
+    memcpy(ip+12,&local,4);
+    memcpy(ip+16,&remote,4);
+    ip[20]=8;
+    assert(write(t[1],ip,32)==32 && packet(x[1],buf)==32 && !memcmp(buf,ip,32));
+    memcpy(ip+12,&remote,4);
+    memcpy(ip+16,&local,4);
+    ip[20]=0;
+    assert(write(x[1],ip,32)==32 && packet(t[1],buf)==32 && !memcmp(buf,ip,32));
+    ip[9]=47;
+    assert(write(x[1],ip,32)==32);
+    quiet(t[1]); // no prior GRE route
+    memcpy(ip+12,&local,4);
+    memcpy(ip+16,&remote,4);
+    assert(write(t[1],ip,32)==32 && packet(x[1],buf)==32 && !memcmp(buf,ip,32));
+    ip[9]=50;
+    split(t[1],ip,32,8);
+    assert(packet(x[1],buf)==24 && buf[7]==1 && buf[9]==50);
+    assert(packet(x[1],buf)==28 && buf[6]==32);
+    size_t n=tcp_build(ip,sizeof ip,local,remote,42010,443,5,0,TCP_SYN,NULL,0,2000,1100,0);
+    split(t[1],ip,n,8);
+    assert(packet(t[1],buf)>=40 && (buf[33]&TCP_RST));
+    quiet(x[1]); // even a TCP header split at byte 8 cannot bypass the list
+    n=tcp_build(ip,sizeof ip,local,remote,42010,80,5,0,TCP_SYN,NULL,0,2000,1100,0);
+    split(t[1],ip,n,8);
+    assert(packet(x[1],buf)==n-8 && buf[7]==1);
+    assert(packet(x[1],buf)==28 && buf[6]==32);
+    uint8_t quote[56]={0x45,0,0,56,1,1,0,0,64,1};
+    uint32_t hop=inet_addr("192.0.2.10");
+    memcpy(quote+12,&hop,4);
+    memcpy(quote+16,&local,4);
+    quote[20]=11;
+    memcpy(quote+28,ip,28);
+    assert(write(x[1],quote,56)==56 && packet(t[1],buf)==56);
+    quote[50]=99;
+    assert(write(x[1],quote,56)==56);
+    quiet(t[1]);
+
+    // Reassemble the full DNS message before learning, NAT all fragments.
+    int u[2];
+    struct tun_dev writer={.fd=pair_fd(u)};
+    uint32_t original=inet_addr("9.9.9.9"), resolver=inet_addr("1.1.1.1");
+    uint8_t answer[]={0,1,129,128,0,1,0,1,0,0,0,0,1,'z',4,'t','e','s','t',0,0,1,0,1,
+                      192,12,0,1,0,1,0,0,0,60,0,4,192,0,2,130};
+    assert(!udp_write_to_client(&writer,local,original,44111,53,answer,24,1));
+    n=packet(u[1],ip);
+    split(t[1],ip,n,16);
+    for (int i=0;i<2;i++) assert(packet(x[1],buf)>20 && !memcmp(buf+16,&resolver,4));
+    assert(!udp_write_to_client(&writer,resolver,local,53,44111,answer,sizeof answer,1));
+    n=packet(u[1],ip);
+    split(x[1],ip,n,16);
+    for (int i=0;i<2;i++) assert(packet(t[1],buf)>20 && !memcmp(buf+12,&original,4));
+    assert(!udp_write_to_client(&writer,local,inet_addr("192.0.2.130"),44332,123,answer,24,1));
+    n=packet(u[1],ip);
+    split(t[1],ip,n,16);
+    assert(packet(d[1],buf)==n && buf[6]==0);
+    assert(!udp_write_to_client(&writer,local,remote,44333,123,answer,24,1));
+    n=packet(u[1],ip);
+    ip[3]=36; ip[6]=32; ip[7]=0;
+    assert(write(t[1],ip,36)==36);
+    ip[6]=0; ip[7]=1;
+    assert(write(t[1],ip,36)==36);
+    quiet(x[1]); quiet(d[1]); // overlapping fragments
+    ip[3]=n; ip[7]=0;
+    atomic_store(&r->mtu,0);
+    atomic_store(&r->outage,1);
+    assert(write(t[1],ip,n)==n);
+    quiet(d[1]); quiet(x[1]); // drop is the default
+    atomic_store(&r->allow_direct,1);
+    assert(write(t[1],ip,n)==n && packet(d[1],buf)==n);
+    uint32_t forbidden=inet_addr("198.51.100.2");
+    memcpy(ip+16,&forbidden,4);
+    assert(write(t[1],ip,n)==n && packet(t[1],buf)>28 && buf[9]==1);
+    quiet(d[1]); // AllowedIPs still apply during an outage
+    n=tcp_build(ip,sizeof ip,local,remote,42014,443,5,0,TCP_SYN,NULL,0,2000,1100,0);
+    assert(write(t[1],ip,n)==n && packet(t[1],buf)>=40 && (buf[33]&TCP_RST));
+    quiet(d[1]); // block still wins
+    atomic_store(&r->outage,0);
+    atomic_store(&r->mtu,1280);
+    assert(!udp_write_to_client(&writer,local,remote,44333,123,answer,24,1));
+    n=packet(u[1],ip);
+    assert(write(t[1],ip,n)==n && packet(x[1],buf)==n);
+    quiet(d[1]); // recovered, same UDP tuple
+    close(u[0]); close(u[1]);
+}
+
 JNIEXPORT void JNICALL Java_XSteer_routes(JNIEnv *env,jclass cls) {
     int t[2],d[2],x[2];
     uint32_t local=inet_addr("10.77.0.2"), remote=inet_addr("192.0.2.8");
     struct packet_router r={.tun=pair_fd(t),.direct=pair_fd(d),.proxy=pair_fd(x),
-        .mtu=1280,.local=local,.stop=eventfd(0,EFD_NONBLOCK),.peer={.allowed_n=1}};
+        .mtu=1280,.local=local,.stop=eventfd(0,EFD_NONBLOCK),.peer={.allowed_n=2,.allowed={{0xc0000200,0xffffff00,24},{0x01010101,0xffffffff,32}}}};
     char rules[]="proxy\nblock list tcp/443\n+ cidr 192.0.2.0/24 -\ndirect suffix test\ndirect cidr 2001:db8::/32";
     assert(!policy_init(rules,"1.1.1.1"));
     pthread_t thread;
@@ -171,11 +291,38 @@ JNIEXPORT void JNICALL Java_XSteer_routes(JNIEnv *env,jclass cls) {
     assert(!udp_write_to_client6(&tun,src6,dst6,42002,443,answer,24,1));
     assert(packet(t[1],buf)>48 && buf[6]==58);
     assert(atomic_load(&blocked)==2);
+    l3(t,d,x,&r);
     assert(write(r.stop,&(uint64_t){1},8)==8);
     pthread_join(thread,NULL);
     assert(!r.failed);
     for (int i=0;i<2;++i) { close(d[i]); close(x[i]); close(t[i]); }
     close(r.stop);
+}
+
+void xs_dns_exchange(void);
+void xs_ipv6_exchange(void);
+JNIEXPORT void JNICALL Java_XSteer_ipv6Packet(JNIEnv *env,jclass cls) {
+    struct tun_dev t={.fd=host[1]};
+    uint8_t src[16],dst[16],buf[1600];
+    assert(inet_pton(AF_INET6,"fd59:57ee::2",src)==1);
+    assert(inet_pton(AF_INET6,"2001:db8::1",dst)==1);
+    assert(!udp_write_to_client6(&t,src,dst,40778,1246,(uint8_t *)"ping",4,1));
+    xs_ipv6_exchange();
+    assert(packet(t.fd,buf)==52 && !memcmp(buf+48,"pong",4));
+    assert(!memcmp(buf+8,dst,16) && !memcmp(buf+24,src,16));
+    dst[3]=0xb9;
+    assert(!udp_write_to_client6(&t,src,dst,40778,1246,(uint8_t *)"ping",4,1));
+    assert(packet(t.fd,buf)>48 && buf[6]==58);
+}
+
+JNIEXPORT void JNICALL Java_XSteer_fallbackDns(JNIEnv *env,jclass cls) {
+    struct tun_dev t={.fd=host[1]};
+    uint8_t buf[1600];
+    uint32_t src=inet_addr("10.77.0.9"), dst=inet_addr("9.9.9.9");
+    assert(!udp_write_to_client(&t,src,dst,40776,53,(uint8_t *)"ping",4,1));
+    xs_dns_exchange();
+    assert(packet(t.fd,buf)==32 && !memcmp(buf+28,"pong",4));
+    assert(!memcmp(buf+12,&dst,4) && !memcmp(buf+16,&src,4) && buf[21]==53);
 }
 
 void xs_direct_exchange(void);

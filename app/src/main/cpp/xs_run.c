@@ -1,12 +1,14 @@
 #define _GNU_SOURCE
 #include "jni_mobile.h"
 #include "mobile.h"
+#include "trace.h"
 #include "xs_router.h"
 #include "xsfd.h"
 #include "wipe.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <time.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,22 +22,62 @@ static struct xs_fd_stats snapshot;
 static uint64_t sample_ms, sample_rx;
 static uint32_t receive_kbps;
 static struct xs_fd_control *control;
-static int stop_fd = -1, stopping;
+static int stop_fd = -1, stopping, allow_direct;
+static struct session *active;
+static atomic_int last_error;
+int mobile_xs_retrying(struct xs_fd_control *ctl);
 
 struct session {
     JavaVM *vm;
     jobject owner;
-    jmethodID save;
+    jmethodID save, changed;
+    atomic_int protect_error;
     struct packet_router router;
+    int legacy, restart;
+    char *latest, mode[5], choice[254];
 };
+
+static void discard(char *p) {
+    if (p) { steer_wipe(p,strlen(p)); free(p); }
+}
+
+static int protect_socket(void *arg, int fd) {
+    int rc=mobile_protect(arg,fd);
+    if (rc) atomic_store(&((struct session *)arg)->protect_error,1);
+    return rc;
+}
+
+// The fd client publishes primary path callbacks on the xsRun thread.
+// Notify Android only on transitions, even while the UI is backgrounded.
+static void path_changed(struct session *s) {
+    JNIEnv *env;
+    if ((*s->vm)->GetEnv(s->vm,(void **)&env,JNI_VERSION_1_6)!=JNI_OK) return;
+    (*env)->CallVoidMethod(env,s->owner,s->changed);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
 
 static void state(void *arg, int mtu) {
     struct session *s = arg;
+    if (mtu>0) atomic_store(&s->protect_error,0);
+    if (mtu>0 && atomic_exchange(&s->router.outage,0) && atomic_load(&s->router.allow_direct))
+        router_network_changed();
     atomic_store(&s->router.mtu,mtu);
-    atomic_store(&running,mtu > 0);
+    if (atomic_exchange(&running,mtu>0)!=(mtu>0)) path_changed(s);
 }
 
 static void stats(void *arg, const struct xs_fd_stats *values) {
+    struct session *s=arg;
+    // The core publishes a down snapshot after a failed attempt and also
+    // on exit. Never release traffic during startup, stop or path changes.
+    struct pollfd stop={.fd=s->router.stop,.events=POLLIN};
+    int notify=0;
+    if (!values->mtu && !mobile_xs_retrying(control)) {
+        atomic_store(&s->router.outage,0);
+        wake_router(s->router.stop);
+    } else if (!values->up && !values->mtu && !poll(&stop,1,0)) {
+        notify=!atomic_exchange(&s->router.outage,1);
+        atomic_store(&last_error,atomic_exchange(&s->protect_error,0)?2:1);
+    }
     pthread_mutex_lock(&stats_lock);
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC,&ts);
@@ -48,10 +90,17 @@ static void stats(void *arg, const struct xs_fd_stats *values) {
     }
     snapshot = *values;
     pthread_mutex_unlock(&stats_lock);
+    if (notify) path_changed(s);
 }
 
 static int save(void *arg, const char *profile, size_t len) {
     struct session *s = arg;
+    char *copy=strndup(profile,len);
+    if (!copy) return -1;
+    pthread_mutex_lock(&control_lock);
+    discard(s->latest);
+    s->latest=copy;
+    pthread_mutex_unlock(&control_lock);
     JNIEnv *env;
     int attach = (*s->vm)->GetEnv(s->vm,(void **)&env,JNI_VERSION_1_6) != JNI_OK;
     if (attach && (*s->vm)->AttachCurrentThread(s->vm,(void *)&env,NULL) != JNI_OK) return -1;
@@ -64,6 +113,7 @@ static int save(void *arg, const char *profile, size_t len) {
     }
     if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok=0; }
     if (attach) (*s->vm)->DetachCurrentThread(s->vm);
+    if (!ok) atomic_store(&last_error,3);
     return ok ? 0 : -1;
 }
 
@@ -74,8 +124,16 @@ JNIEXPORT jobjectArray JNICALL JNI(xsStats)(JNIEnv *env, jclass cls, jlongArray 
     // Older hubs and the first few intervals have no Delivery report.
     uint32_t kbps = v.delivered ? v.delivered : receive_kbps;
     pthread_mutex_unlock(&stats_lock);
-    jlong values[] = {v.up,v.quic,kbps,v.rtt_us,v.certificate_until,v.mtu,v.target,v.catalog_serial};
-    (*env)->SetLongArrayRegion(env,out,0,8,values);
+    pthread_mutex_lock(&control_lock);
+    int outage=active && atomic_load(&active->router.outage);
+    int fallback=outage && allow_direct;
+    pthread_mutex_unlock(&control_lock);
+    jlong values[] = {v.up,v.quic,kbps,v.rtt_us,v.certificate_until,v.mtu,v.target,v.catalog_serial,
+                      v.dropped,v.resets,v.queue_us,v.recovered,v.datagram,v.tx_bytes,v.rx_bytes,
+                      atomic_load(&last_error),outage,fallback};
+    jsize cap=(*env)->GetArrayLength(env,out);
+    jsize count=sizeof values/sizeof values[0];
+    (*env)->SetLongArrayRegion(env,out,0,cap<count?cap:count,values);
     jobjectArray names = (*env)->NewObjectArray(env,2,(*env)->FindClass(env,"java/lang/String"),NULL);
     if (names) {
         (*env)->SetObjectArrayElement(env,names,0,(*env)->NewStringUTF(env,v.node));
@@ -87,7 +145,7 @@ JNIEXPORT jobjectArray JNICALL JNI(xsStats)(JNIEnv *env, jclass cls, jlongArray 
 JNIEXPORT jboolean JNICALL JNI(xsSelect)(JNIEnv *env, jclass cls, jbyteArray input) {
     char *choice = utf8(env, input);
     pthread_mutex_lock(&control_lock);
-    int ok = choice && !xs_fd_select(control,choice);
+    int ok = choice && active && !active->restart && !stopping && !xs_fd_select(control,choice);
     pthread_mutex_unlock(&control_lock);
     free(choice);
     return ok;
@@ -95,8 +153,46 @@ JNIEXPORT jboolean JNICALL JNI(xsSelect)(JNIEnv *env, jclass cls, jbyteArray inp
 
 JNIEXPORT jboolean JNICALL JNI(xsNetworkChanged)(JNIEnv *env, jclass cls) {
     pthread_mutex_lock(&control_lock);
-    int ok = !xs_fd_network_changed(control);
+    int ok = active && !stopping;
+    if (ok && active->legacy) {
+        // xsclient only observes the generation counter in adaptive (v2) mode.
+        active->restart=1;
+        wake_router(stop_fd);
+    } else if (ok && !active->restart) ok=!xs_fd_network_changed(control);
     pthread_mutex_unlock(&control_lock);
+    return ok;
+}
+
+JNIEXPORT void JNICALL JNI(xsFallback)(JNIEnv *env, jclass cls, jboolean enabled) {
+    pthread_mutex_lock(&control_lock);
+    int reset=active && allow_direct && !enabled && atomic_load(&active->router.outage);
+    allow_direct=enabled;
+    if (active) atomic_store(&active->router.allow_direct,enabled);
+    pthread_mutex_unlock(&control_lock);
+    if (reset) router_network_changed();
+}
+
+// fd_select can switch exits but cannot change the transport. Stop only
+// the inner path, leaving the VpnService fd and socket stack in place.
+JNIEXPORT jboolean JNICALL JNI(xsReconfigure)(JNIEnv *env, jclass cls, jbyteArray mode, jbyteArray selection) {
+    char *transport=utf8(env,mode), *choice=utf8(env,selection);
+    pthread_mutex_lock(&control_lock);
+    int ok=0;
+    if (active && !active->legacy && !stopping && transport && strlen(transport)<sizeof active->mode &&
+        (!selection || (choice && strlen(choice)<sizeof active->choice))) {
+        char *valid=configure_profile(active->latest,transport,choice);
+        if (valid) {
+            discard(valid);
+            strcpy(active->mode,transport);
+            strcpy(active->choice,choice?choice:"");
+            active->restart=1;
+            wake_router(stop_fd);
+            ok=1;
+        }
+    }
+    pthread_mutex_unlock(&control_lock);
+    free(choice);
+    free(transport);
     return ok;
 }
 
@@ -139,12 +235,18 @@ JNIEXPORT jint JNICALL JNI(xsRun)(JNIEnv *env, jclass cls, jobject owner, jint f
     if (!profile || !c || xs_conf_parse(profile,strlen(profile),XS_ROLE_SPOKE,c,&sec,error,sizeof error)
         || *c->revoked_file || *c->tls_ca_file || *c->service_dir || prepare_vpn(env,owner,policy,dns)) goto end;
     xs_conf_wipe(&sec);
+    atomic_store(&xs_packets,1);
+    s.latest=strdup(profile);
+    if (!s.latest) goto end;
+    s.legacy=!c->trust.enabled;
     s.router.peer = c->peer[0];
     s.router.local = htonl(c->addr);
     (*env)->GetJavaVM(env,&s.vm);
     s.owner = (*env)->NewGlobalRef(env,owner);
     s.save = (*env)->GetMethodID(env,(*env)->GetObjectClass(env,owner),"saveProfile","([B)Z");
     if (!s.owner || !s.save) goto end;
+    s.changed = (*env)->GetMethodID(env,(*env)->GetObjectClass(env,owner),"pathChanged","()V");
+    if (!s.changed) goto end;
     rc = 1;
     ctl = xs_fd_new();
     s.router.stop = eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
@@ -156,22 +258,58 @@ JNIEXPORT jint JNICALL JNI(xsRun)(JNIEnv *env, jclass cls, jobject owner, jint f
     pthread_t stack, packets;
     pthread_mutex_lock(&control_lock);
     control = ctl;
+    active=&s;
+    atomic_store(&s.router.allow_direct,allow_direct);
     stop_fd = s.router.stop;
     if (stopping) signal_stop();
     pthread_mutex_unlock(&control_lock);
     if (pthread_create(&stack,NULL,direct_stack,(void *)(intptr_t)direct[1])) goto end;
     direct[1] = -1;
     pthread_detach(stack); // stack_run_fd has no stop API. Dies with :vpn.
-    if (pthread_create(&packets,NULL,packet_loop,&s.router)) goto end;
-    struct xs_fd_options options = {.tun=proxy[1], .stop=s.router.stop, .arg=&s,
-                                    .protect=mobile_protect, .state=state};
     struct xs_fd_events events = {.profile=save, .stats=stats};
-    rc = xs_run_fd_ex(&options,profile,strlen(profile),ctl,&events);
-    wake_router(s.router.stop);
-    pthread_join(packets,NULL);
-    if (!rc && atomic_load(&s.router.failed)) rc = 1;
+    for (;;) {
+        rc=1;
+        if (pthread_create(&packets,NULL,packet_loop,&s.router)) break;
+        struct xs_fd_options options = {.tun=proxy[1], .stop=s.router.stop, .arg=&s,
+                                        .protect=protect_socket, .state=state};
+        rc = xs_run_fd_ex(&options,profile,strlen(profile),ctl,&events);
+        wake_router(s.router.stop);
+        pthread_join(packets,NULL);
+        if (!rc && atomic_load(&s.router.failed)) rc = 1;
+        pthread_mutex_lock(&control_lock);
+        // Signed revocation and stop take precedence over a queued restart.
+        if (rc || !s.restart || stopping) {
+            active=NULL;
+            pthread_mutex_unlock(&control_lock);
+            break;
+        }
+        char *next=s.legacy ? strdup(s.latest) :
+            configure_profile(s.latest,s.mode,*s.choice?s.choice:NULL);
+        s.restart=0;
+        uint64_t event;
+        ssize_t got;
+        do got=read(s.router.stop,&event,sizeof event); while (got<0 && errno==EINTR);
+        pthread_mutex_unlock(&control_lock);
+        if (!next || got!=sizeof event) { discard(next); rc=2; break; }
+        discard(profile);
+        profile=next;
+        if (atomic_exchange(&s.router.outage,0) && atomic_load(&s.router.allow_direct))
+            router_network_changed();
+        atomic_store(&s.router.mtu,0);
+        path_changed(&s);
+        pthread_mutex_lock(&stats_lock);
+        snapshot=(struct xs_fd_stats){0};
+        receive_kbps=sample_ms=sample_rx=0;
+        pthread_mutex_unlock(&stats_lock);
+        close(proxy[0]);
+        close(proxy[1]);
+        proxy[0]=proxy[1]=-1;
+        if (socketpair(AF_UNIX,flags,0,proxy)) { rc=1; break; }
+        s.router.proxy=proxy[0];
+    }
 end:
     pthread_mutex_lock(&control_lock);
+    active=NULL;
     control = NULL;
     stop_fd = -1;
     pthread_mutex_unlock(&control_lock);
@@ -184,7 +322,8 @@ end:
         if (proxy[i]>=0) close(proxy[i]);
     }
     xs_conf_wipe(&sec);
-    if (profile) { steer_wipe(profile,strlen(profile)); free(profile); }
+    discard(profile);
+    discard(s.latest);
     free(c);
     return rc;
 }

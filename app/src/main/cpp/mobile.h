@@ -26,3 +26,4 @@ extern atomic_llong uploaded, downloaded, blocked;
 int mobile_protect(void *ctx, int fd);
 int router_start(struct endpoint *node, int fd, stack_ready_fn ready);
 int router_switch(struct endpoint *node);
+void router_network_changed(void);

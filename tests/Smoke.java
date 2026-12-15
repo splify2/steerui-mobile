@@ -1,5 +1,7 @@
 import static java.nio.charset.StandardCharsets.UTF_8;
 import org.splify2.steerui.Core;
+import org.splify2.steerui.DefaultNetwork;
+import static org.splify2.steerui.TunnelSwitch.*;
 import java.util.Base64;
 
 public class Smoke {
@@ -8,6 +10,28 @@ public class Smoke {
     static native void dns();
     static native void tcp();
     static native void https();
+    static native void expectNetworkReset();
+    static void network() {
+        assert plan("a",true,"a",true,false,true)==LIVE;
+        assert plan("a",true,"b",true,false,true)==RESTART;
+        assert plan("a",true,"v",false,false,true)==RESTART;
+        assert plan("v",false,"b",true,false,true)==RESTART;
+        assert plan("v",false,"w",false,false,true)==LIVE;
+        assert plan("a",true,"a",true,true,true)==RESTART;
+        assert plan("a",true,"b",true,false,false)==MANUAL;
+        System.out.println("Switch plan / live exit / multiple profiles / regular nodes / pending rules OK");
+        DefaultNetwork n = new DefaultNetwork();
+        assert !n.available(100, 1, false);
+        assert !n.available(200, 3, true) && n.kind()==1;
+        assert !n.available(100, 1, false);
+        assert n.available(101, 2, false);
+        n.lost(100);
+        assert n.kind()==2 && !n.available(101, 2, false);
+        n.lost(101);
+        assert n.kind()==5 && n.available(101, 2, false);
+        assert n.available(102, 1, false);
+        System.out.println("Default network / duplicate / VPN ignored / Wi-Fi -> cellular -> Wi-Fi OK");
+    }
     static final java.util.concurrent.atomic.AtomicInteger protectedCount = new java.util.concurrent.atomic.AtomicInteger();
     public boolean protect(int fd) { protectedCount.incrementAndGet(); return fd >= 0; }
     static byte[] bytes(String s) { return s.getBytes(UTF_8); }
@@ -35,6 +59,8 @@ public class Smoke {
         assert Core.inspect(bytes("ss://rc4-md5:p@h.example:1")) == null;
         assert Core.subscription(new byte[]{1,0,2}) == null;
         System.out.println("JNI UTF-8 / Base64 / malformed input OK");
+        network();
+        assert Core.traceRead()==null;
         int fd = fixture();
         System.out.println("CIDR / DNS rules / 204 validation OK");
         boolean hy = args.length>1;
@@ -51,9 +77,11 @@ public class Smoke {
         t.start();
         for(int i=0; i<100 && Core.stats()[0]==0; ++i) Thread.sleep(20);
         assert Core.stats()[0]==1;
+        Core.traceContext(true,1,true);
         packets();
         assert Core.stats()[3]==2;
         if (hy) {
+            Core.networkChanged();
             assert !Core.change(bytes(links[0]));
             System.out.println("Hysteria2 DC_INLOOP lazy startup / blocked TCP+UDP / restart required OK");
             Runtime.getRuntime().halt(0);
@@ -66,6 +94,21 @@ public class Smoke {
         tcp();
         assert protectedCount.get()==4;
         System.out.println("TCP SYN-ACK / SACK / reordered payload / SOCKS5 CONNECT round trip OK");
+        Core.traceContext(true,2,false);
+        Core.networkChanged();
+        expectNetworkReset();
+        String trace = new String(Core.traceRead(),UTF_8);
+        for (String expected : new String[]{"TUN DNS","Ответ DNS","TUN SYN","Прокси","Напрямую","Блок",
+                "Установщик","Транспорт","Запрос DNS передан","Первый ответ","RST","t=","u=","экран выкл","Wi-Fi","LTE"})
+            assert trace.contains(expected) : expected+" in "+trace;
+        for (String secret : new String[]{"h.example","a.test","192.0.","203.0.","8.8.","port=45001","port=47001",
+                "00000000","Москва","ping","pong","vless://"})
+            assert !trace.contains(secret) : secret;
+        assert Core.traceRead()==null;
+        Core.traceContext(false,2,true);
+        packets();
+        assert Core.traceRead()==null;
+        System.out.println("Network change resets old TCP / anonymous TUN -> DNS, transport, response, RST / opt out OK");
         assert Core.change(bytes(links[0]));
         assert !Core.change(bytes(links[1]));
         System.out.println("stack_run_fd / IPv4 TCP RST / IPv6 UDP ICMP / change OK");

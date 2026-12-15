@@ -22,7 +22,8 @@ internal fun String.digest() = MessageDigest.getInstance("SHA-256")
 internal data class Node(
     val link: String, val protocol: String, val name: String, val host: String,
     val port: String, val source: String,
-    val xsTransport: String = "auto", val xsChoice: String = ""
+    val xsTransport: String = "auto", val xsChoice: String = "",
+    val onFail: String = "drop", val bootstrap: Boolean = false
 ) {
     val id = link.digest()
     val xs get() = link.startsWith("xs-profile:")
@@ -30,7 +31,8 @@ internal data class Node(
     val title get() = name.ifBlank { address }
     fun json() = JSONObject().put("link", link).put("protocol", protocol).put("name", name)
         .put("host", host).put("port", port).put("source", source)
-        .apply { if (xs) put("xsTransport", xsTransport).put("xsChoice", xsChoice) }
+        .apply { if (xs) put("xsTransport", xsTransport).put("xsChoice", xsChoice)
+            .put("on_fail", onFail).put("bootstrap", bootstrap) }
 }
 
 internal data class Rule(val kind: String, val pattern: String, val action: String) {
@@ -65,7 +67,8 @@ internal data class Settings(
     val dns: String = "1.1.1.1",
     val only: Boolean = false,
     val apps: Set<String> = emptySet(),
-    val lists: List<Destination> = emptyList()
+    val lists: List<Destination> = emptyList(),
+    val trace: Boolean = false
 ) {
     val node get() = nodes.firstOrNull { it.id == selected }
     val byId = lists.associateBy { it.id }
@@ -110,7 +113,7 @@ internal data class Settings(
         require(withinLimits)
         val data = JSONObject().put("version", 2).put("lists", JSONArray(lists.map { it.json() }))
             .put("nodes", JSONArray(nodes.map { it.json() }))
-            .put("selected", selected).put("urls", JSONArray(urls))
+            .put("trace", trace).put("selected", selected).put("urls", JSONArray(urls))
             .put("rules", JSONArray(rules.map { it.json() })).put("fallback", fallback)
             .put("dns", dns).put("only", only).put("apps", JSONArray(apps)).toString().toByteArray()
         require(data.size <= 12 * 1024 * 1024)
@@ -138,13 +141,16 @@ internal data class Settings(
                 list("nodes") { n ->
                     Node(n.getString("link"), n.getString("protocol"), n.getString("name"),
                         n.getString("host"), n.getString("port"), n.getString("source"),
-                        n.optString("xsTransport", "auto"), n.optString("xsChoice", ""))
+                        n.optString("xsTransport", "auto"), n.optString("xsChoice", ""),
+                        if (n.optString("on_fail") == "direct") "direct" else "drop",
+                        n.optBoolean("bootstrap", false))
                 },
                 json.getString("selected"), strings("urls"),
                 list("rules") { Rule(it.getString("kind"), it.getString("pattern"), it.getString("action")) },
                 json.getString("fallback"), json.getString("dns"), json.getBoolean("only"), strings("apps").toSet(),
                 // v1 stored the same ordered single rules, without a list registry.
-                if (json.has("lists")) list("lists") { Destination.read(it) } else emptyList()
+                if (json.has("lists")) list("lists") { Destination.read(it) } else emptyList(),
+                json.optBoolean("trace", false)
             )
         }
     }

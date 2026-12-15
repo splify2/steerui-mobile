@@ -185,16 +185,14 @@ JNIEXPORT jobjectArray JNICALL JNI(xsNodes)(JNIEnv *env, jclass cls, jbyteArray 
     return list.rows;
 }
 
-// Select before opening the TUN. Never silently substitute a different
-// transport or a different country for a requested one.
-JNIEXPORT jbyteArray JNICALL JNI(xsConfigure)(JNIEnv *env, jclass cls, jbyteArray input,
-                                             jbyteArray mode, jbyteArray selection) {
-    char *profile = utf8(env, input), *transport = utf8(env, mode), *choice = utf8(env, selection);
+// Called before startup and again after the previous path has published
+// its final credential update. Return a separately owned secret buffer.
+char *configure_profile(const char *profile, const char *transport, const char *choice) {
     struct xs_conf *c = malloc(sizeof *c);
     struct xs_secrets sec = {0};
     char error[256];
-    jbyteArray result = NULL;
-    if (!profile || !c || !transport || (selection && !choice) ||
+    char *result = NULL;
+    if (!profile || !c || !transport ||
         xs_conf_parse(profile, strlen(profile), XS_ROLE_SPOKE, c, &sec, error, sizeof error) ||
         !usable(c)) goto done;
     int modes = !strcmp(transport,"tcp") ? 1 : !strcmp(transport,"quic") ? 2 :
@@ -209,14 +207,39 @@ JNIEXPORT jbyteArray JNICALL JNI(xsConfigure)(JNIEnv *env, jclass cls, jbyteArra
         }
         if ((choice && xs_select_node(c, choice)) || (c->node_modes && !(c->node_modes & modes))) goto done;
     } else if (choice || modes == 2) goto done;
-    char *configured = render(c, &sec);
-    if (configured) result = bytes(env, configured);
-    discard(configured);
+    result = render(c, &sec);
 done:
     xs_conf_wipe(&sec);
+    free(c);
+    return result;
+}
+
+JNIEXPORT jbyteArray JNICALL JNI(xsConfigure)(JNIEnv *env, jclass cls, jbyteArray input,
+                                             jbyteArray mode, jbyteArray selection) {
+    char *profile = utf8(env, input), *transport = utf8(env, mode), *choice = utf8(env, selection);
+    char *configured = (selection && !choice) ? NULL : configure_profile(profile,transport,choice);
+    jbyteArray result = configured ? bytes(env,configured) : NULL;
+    discard(configured);
     discard(profile);
     free(transport);
     free(choice);
+    return result;
+}
+
+JNIEXPORT jbyteArray JNICALL JNI(xsExport)(JNIEnv *env, jclass cls, jbyteArray input) {
+    char *profile=utf8(env,input), *link=calloc(1,XS_INVITE_MAX+1), error[256];
+    struct xs_conf *c=malloc(sizeof *c);
+    struct xs_secrets sec={0};
+    jbyteArray result=NULL;
+    if (profile && c && link &&
+        !xs_conf_parse(profile,strlen(profile),XS_ROLE_SPOKE,c,&sec,error,sizeof error) && usable(c)) {
+        int rc=c->trust.enabled ? xs_invite_export(c,&sec,link) :
+            xs_link_render(c,&sec,NULL,link,XS_INVITE_MAX+1,error,sizeof error);
+        if (!rc) result=bytes(env,link);
+    }
+    xs_conf_wipe(&sec);
+    discard(profile);
+    if (link) { steer_wipe(link,XS_INVITE_MAX+1); free(link); }
     free(c);
     return result;
 }
