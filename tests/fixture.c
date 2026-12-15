@@ -212,3 +212,57 @@ JNIEXPORT void JNICALL Java_Smoke_https(JNIEnv *env, jclass cls) {
     testing_tls=0;
     release_endpoint(e);
 }
+
+JNIEXPORT void JNICALL Java_Lists_order(JNIEnv *env, jclass cls, jbyteArray input) {
+    jsize n = (*env)->GetArrayLength(env, input);
+    char *lines = calloc(n+1, 1);
+    (*env)->GetByteArrayRegion(env, input, 0, n, (jbyte *)lines);
+    assert(!policy_init(lines, "1.1.1.1"));
+    free(lines);
+    struct flow_key key = {.dst=inet_addr("198.51.100.1"), .proto=17, .dport=51000};
+    assert(lookup(&key) == BLOCK);
+    key.proto=6;
+    assert(lookup(&key) == PROXY);
+    key.proto=17;
+    key.dport=52000;
+    assert(lookup(&key) == PROXY);
+    key.dst=inet_addr("192.0.2.5");
+    uint8_t answer[] = {0,1,129,128,0,1,0,1,0,0,0,0,1,'A',4,'t','e','s','t',0,0,1,0,1,
+                       192,12,0,1,0,1,0,0,0,60,0,4,192,0,2,5};
+    dns_learn(answer, sizeof answer);
+    key.dport=443;
+    assert(lookup(&key) == BLOCK);
+    key.proto=6;
+    assert(lookup(&key) == DIRECT);
+    key.dport=80;
+    assert(lookup(&key) == BLOCK);
+    key.v6=1;
+    inet_pton(AF_INET6, "2001:db8::1", key.dst6);
+    key.dport=443;
+    assert(lookup(&key) == DIRECT);
+    char first[]="block\nproxy cidr 192.0.2.1/24\ndirect list any\n+ suffix test -\n";
+    assert(!policy_init(first, "1.1.1.1"));
+    key.v6=0;
+    key.dst=inet_addr("192.0.2.5");
+    dns_learn(answer, sizeof answer);
+    assert(lookup(&key) == PROXY);
+    char domain[]="proxy\nblock list any\n+ child test -\n+ suffix b.test -\n";
+    assert(!policy_init(domain, "1.1.1.1"));
+    dns_learn(answer, sizeof answer);
+    assert(lookup(&key) == BLOCK);
+    answer[33] = 0; // zero TTL clears the old name
+    dns_learn(answer, sizeof answer);
+    assert(lookup(&key) == PROXY);
+    uint8_t v6[] = {0,1,129,128,0,1,0,1,0,0,0,0,1,'b',4,'t','e','s','t',0,0,28,0,1,
+                    192,12,0,28,0,1,0,0,0,60,0,16,32,1,13,184,0,0,0,0,0,0,0,0,0,0,0,1};
+    key.v6=1;
+    inet_pton(AF_INET6, "2001:db8::1", key.dst6);
+    dns_learn(v6, sizeof v6);
+    assert(lookup(&key) == BLOCK);
+    char boundary[]="direct\nblock list any\n+ suffix est -\n+ child b.test -\n";
+    assert(!policy_init(boundary, "1.1.1.1"));
+    dns_learn(v6, sizeof v6);
+    assert(lookup(&key) == DIRECT);
+    char empty[]="proxy\nblock list any\n";
+    assert(policy_init(empty, "1.1.1.1"));
+}

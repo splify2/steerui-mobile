@@ -10,25 +10,17 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
@@ -40,7 +32,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { SteerApp(model, ::prepareVpn) }
+        setContent { Andromeda { SteerApp(model, ::prepareVpn) } }
     }
     override fun onStart() { super.onStart(); model.attach() }
     override fun onStop() { model.detach(); super.onStop() }
@@ -64,100 +56,81 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private val palette = lightColorScheme(
-    primary = Color(0xff006c62), onPrimary = Color.White,
-    primaryContainer = Color(0xffc7f5e6), onPrimaryContainer = Color(0xff004e47),
-    secondaryContainer = Color(0xffd5eee9), onSecondaryContainer = Color(0xff00594f),
-    background = Color(0xfff5f8fb), surface = Color.White,
-    surfaceVariant = Color(0xffe6edf2), onSurfaceVariant = Color(0xff526574),
-    onSurface = Color(0xff142c39), onBackground = Color(0xff142c39),
-    outline = Color(0xff72838d), outlineVariant = Color(0xffdce5eb)
-)
-
-private val tabs = listOf(
-    "Главная" to Icons.Default.Home, "Узлы" to Icons.Default.Dns,
-    "Правила" to Icons.Default.AltRoute, "DNS" to Icons.Default.Language,
-    "Журнал" to Icons.Default.ReceiptLong
-)
+private val tabs = listOf("VPN" to R.drawable.an_vpn, "Узлы" to R.drawable.an_nodes,
+    "Правила" to R.drawable.an_route, "Списки" to R.drawable.an_catalog,
+    "Журнал" to R.drawable.an_journal)
 
 @Composable
-private fun SteerApp(model: MobileModel, connect: () -> Unit) {
-    var page by rememberSaveable { mutableIntStateOf(0) }
-    val messages = remember { SnackbarHostState() }
-    LaunchedEffect(model) {
-        for (text in model.notices) messages.showSnackbar(text)
-    }
-    MaterialTheme(colorScheme = palette) {
-        Scaffold(
-            snackbarHost = { SnackbarHost(messages) },
-            bottomBar = {
-                NavigationBar(containerColor = Color.White, tonalElevation = 0.dp) {
-                    tabs.forEachIndexed { index, (label, icon) ->
-                        NavigationBarItem(selected = page == index, onClick = { page = index },
-                            icon = { Icon(icon, null) }, label = { Text(label, maxLines = 1) })
-                    }
-                }
-            }
-        ) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding).imePadding().padding(horizontal = 18.dp)) {
-                Row(Modifier.fillMaxWidth().padding(vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (page == 0) "SteerUI" else tabs[page].first, Modifier.weight(1f),
-                        style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                    if (page == 0) {
-                        BadgeText("Steer 2.5.1")
-                    } else {
-                        Icon(if (model.tunnel.ready) Icons.Default.VpnLock else Icons.Default.Shield,
-                            if (model.tunnel.ready) "VPN включён" else "VPN выключен",
-                            tint = if (model.tunnel.ready) palette.primary else palette.outline)
-                    }
-                }
-                if (model.pending) {
-                    Text("Чтобы применить изменения, отключите VPN и подключитесь снова.",
-                        Modifier.fillMaxWidth().padding(bottom = 10.dp), color = palette.primary,
-                        style = MaterialTheme.typography.bodyMedium)
-                }
-                if (model.loadError) {
-                    Hint("Не удалось прочитать settings.json. Файл сохранён без изменений.")
-                } else if (!model.loaded) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
-                } else when (page) {
-                    0 -> Home(model, connect) { page = 1 }
-                    1 -> Nodes(model)
-                    2 -> Rules(model)
-                    3 -> Dns(model)
-                    4 -> Journal(model)
-                }
+private fun Navigation(page: Int, select: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth().background(colors.rail).padding(4.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        tabs.forEachIndexed { index, (label, icon) ->
+            val active = page == index
+            val ink = if (active) colors.selectedInk else colors.secondary
+            Column(Modifier.weight(1f).background(if (active) colors.accentSoft else Color.Transparent, An.inner)
+                .semantics { selected = active }.tap(An.inner, role = Role.Tab) { select(index) }
+                .padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Glyph(icon, ink)
+                Label(label, style = type.caption, ink = ink, center = true)
             }
         }
     }
 }
 
 @Composable
-internal fun BadgeText(text: String) {
-    Text(text, Modifier.clip(RoundedCornerShape(10.dp)).background(palette.secondaryContainer)
-        .padding(horizontal = 10.dp, vertical = 6.dp),
-        style = MaterialTheme.typography.labelMedium, color = palette.onSecondaryContainer)
-}
-
-@Composable
-internal fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
-    Surface(modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp), color = Color.White) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
+private fun ApplyPill(model: MobileModel) {
+    Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+        Button("Переподключить VPN", Modifier.floating(An.floating, 9999), icon = R.drawable.an_refresh, shape = An.pill,
+            enabled = model.available && !model.saving && model.refreshing == null && model.config.node != null,
+            click = model::reconnect)
     }
 }
 
 @Composable
-internal fun Hint(text: String, modifier: Modifier = Modifier) {
-    Text(text, modifier, style = MaterialTheme.typography.bodyMedium, color = palette.onSurfaceVariant)
+private fun SteerApp(model: MobileModel, connect: () -> Unit) {
+    var page by rememberSaveable { mutableIntStateOf(0) }
+    var dns by rememberSaveable { mutableStateOf(false) }
+    var notice by remember { mutableStateOf("") }
+    LaunchedEffect(model) {
+        for (text in model.notices) {
+            notice = text
+            delay(4000)
+            notice = ""
+        }
+    }
+    Column(Modifier.fillMaxSize().background(colors.page).imePadding()) {
+        Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp)) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(An.inline),
+                verticalAlignment = Alignment.CenterVertically) {
+                Label(if (page == 0) "SteerUI" else tabs[page].first, Modifier.weight(1f), type.title)
+                if (page == 0) Badge("Steer 2.5.1") else {
+                    StatusDot(model.tunnel.ready, model.waiting)
+                    Hint(if (model.tunnel.ready) "VPN включён" else if (model.waiting) "Подключение" else "VPN выключен")
+                }
+            }
+            when {
+                model.loadError -> Hint("Не удалось прочитать settings.json. Файл сохранён без изменений")
+                !model.loaded -> Skeleton()
+                page == 0 -> Home(model, connect, { page = 1 }, { page = 2 }, { dns = true })
+                page == 1 -> Nodes(model)
+                page == 2 -> Rules(model, { page = 3 }, { dns = true })
+                page == 3 -> Lists(model) { page = 2 }
+                else -> Journal(model)
+            }
+        }
+        if (notice.isNotEmpty()) Label(notice, Modifier.padding(horizontal = 16.dp)
+            .fillMaxWidth().floating(An.toast, 12).background(colors.inverse, An.panel).padding(An.padRow)
+            .semantics { liveRegion = LiveRegionMode.Polite }, type.small, Color.White)
+        if (model.pending && page != 4) ApplyPill(model)
+        Divider()
+        Navigation(page) { page = it }
+    }
+    if (dns) Dns(model) { dns = false }
 }
 
-@Composable
-internal fun Heading(text: String, modifier: Modifier = Modifier) {
-    Text(text, modifier, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
-        maxLines = 2, overflow = TextOverflow.Ellipsis)
-}
-
-private fun amount(bytes: Long): String {
+internal fun amount(bytes: Long): String {
     val units = listOf("Б", "КиБ", "МиБ", "ГиБ", "ТиБ")
     var n = bytes.toDouble()
     var i = 0
@@ -166,71 +139,67 @@ private fun amount(bytes: Long): String {
 }
 
 @Composable
-private fun Rate(icon: ImageVector, label: String, bytes: Long, modifier: Modifier) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            Icon(icon, null, Modifier.size(18.dp), tint = palette.primary)
-            Hint(label)
-        }
-        Text(amount(bytes), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-    }
-}
-
-@Composable
-private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit) {
+private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: () -> Unit, dns: () -> Unit) {
     val t = m.tunnel
     val current = if (t.started) m.config.nodes.find { it.id == t.active } else m.config.node
+    val preparing = m.waiting && m.refreshing != null
     val status = when {
-        !m.available -> "Проверка состояния…"
+        !m.available -> "Проверка VPN…"
         t.ready -> "VPN подключён"
+        preparing -> "Обновление списков"
         t.started || m.waiting -> "Подключение…"
         else -> "VPN отключён"
     }
     val action = when {
         t.started -> "Отключить"
+        preparing -> "Отменить"
         current == null -> "Добавить узел"
         else -> "Подключить"
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
-        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Box(Modifier.size(208.dp).background(palette.primary.copy(alpha = 0.06f), CircleShape),
-            contentAlignment = Alignment.Center) {
-            Box(Modifier.size(184.dp).background(palette.primary.copy(alpha = 0.10f), CircleShape),
-                contentAlignment = Alignment.Center) {
-                Button(
-                    onClick = { if (t.started) m.stop() else if (current == null) nodes() else connect() },
-                    enabled = m.available && (t.started || !m.saving && !m.waiting),
-                    shape = CircleShape, modifier = Modifier.size(160.dp), contentPadding = PaddingValues(4.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = if (t.ready) palette.onSurface else palette.primary)
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(Icons.Default.PowerSettingsNew, null, Modifier.size(52.dp))
-                        Spacer(Modifier.height(6.dp))
-                        Text(action)
-                    }
-                }
-            }
-        }
-        Text(status, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-        Panel(Modifier.clip(RoundedCornerShape(20.dp)).clickable(onClick = nodes)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(An.block)) {
+        Card(glass = true) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Icon(Icons.Default.Dns, null, tint = palette.primary)
-                Column(Modifier.weight(1f)) {
-                    Hint(if (t.started) "Текущий узел" else "Выбранный узел")
-                    Heading(current?.title ?: if (t.started) "Узел вне списка" else "Выберите выход")
-                    if (current != null) Hint("${current.protocol.uppercase()} · ${current.address}")
+                StatusDot(t.ready, t.started || m.waiting)
+                Label(status, style = type.verdict)
+            }
+            if (preparing) Hint(m.config.byId[m.refreshing]?.name.orEmpty())
+            if (current != null || t.started) {
+                Row(Modifier.fillMaxWidth().tap(click = nodes), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Heading(current?.title ?: "Узел вне списка")
+                        if (current != null) Code("${current.protocol} · ${current.address}")
+                    }
+                    Glyph(R.drawable.an_right)
                 }
-                Icon(Icons.Default.ChevronRight, "К узлам")
+            } else Hint("Добавьте ссылку на узел или подписку")
+            Button(action, Modifier.fillMaxWidth(), if (t.ready) Tone.Secondary else Tone.Primary,
+                if (current == null && !t.started) R.drawable.an_plus else R.drawable.an_power,
+                enabled = m.available && (t.started || preparing || !m.saving && !m.waiting && m.refreshing == null)) {
+                when {
+                    t.started -> m.stop()
+                    preparing -> m.cancelPreparation()
+                    current == null -> nodes()
+                    else -> connect()
+                }
             }
         }
-        Panel {
-            Row {
-                Rate(Icons.Default.SouthWest, "Получено", t.down, Modifier.weight(1f))
-                Rate(Icons.Default.NorthEast, "Отправлено", t.up, Modifier.weight(1f))
+        Card {
+            Heading("Трафик за сеанс")
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                StatPair("Получено", amount(t.down), Modifier.weight(1f))
+                StatPair("Отправлено", amount(t.up), Modifier.weight(1f))
             }
-            HorizontalDivider()
-            Hint("Заблокировано потоков · ${t.blocked}")
+            Divider()
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Hint("Заблокировано потоков", Modifier.weight(1f))
+                Code(t.blocked.toString())
+            }
         }
-        if (current == null && !t.started) Hint("Добавьте ссылку или подписку на вкладке «Узлы».")
+        Column(verticalArrangement = Arrangement.spacedBy(An.row)) {
+            ListRow("Правила · ${m.config.rules.size}", "По умолчанию — ${actions[m.config.fallback]}",
+                click = rules) { Glyph(R.drawable.an_right) }
+            ListRow("DNS через узел", m.config.dns, click = dns) { Glyph(R.drawable.an_right) }
+        }
     }
 }

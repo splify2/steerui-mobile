@@ -2,6 +2,9 @@
 #include "platform.h"
 #include "quic.h"
 #include "probe.h"
+#include "srs.h"
+#include "dnsd_int.h"
+#include "err.h"
 #include <jni.h>
 #include <pthread.h>
 #include <arpa/inet.h>
@@ -138,4 +141,68 @@ JNIEXPORT jlongArray JNICALL JNI(stats)(JNIEnv *env, jclass cls) {
     jlongArray a = (*env)->NewLongArray(env, 4);
     if (a) (*env)->SetLongArrayRegion(env, a, 0, 4, values);
     return a;
+}
+
+// Called serially by the UI process. Preserve each clause's narrowing,
+// including when a single file mixes plain names and UDP-only subnets.
+#define LIST_CAP (3*1024*1024)
+struct list_output {
+    const struct srs_set *set;
+    char *data;
+    size_t size, count;
+};
+
+static int emit_item(void *ctx, const struct srs_elem *el) {
+    struct list_output *out = ctx;
+    if (el->excl || ++out->count > 50000) return 1;
+    const struct srs_clause *cl = srs_clause(out->set, el->clause);
+    char condition[256], address[INET6_ADDRSTRLEN], cidr[64];
+    l4_to_text(&cl->l4, condition, sizeof condition);
+    const char *kind, *value;
+    if (el->kind == SRS_EL_CIDR) {
+        if (!inet_ntop(el->family == 6 ? AF_INET6 : AF_INET, el->addr, address, sizeof address)) return 1;
+        snprintf(cidr, sizeof cidr, "%s/%d", address, el->plen);
+        kind = "cidr";
+        value = cidr;
+    } else {
+        value = el->str;
+        if (el->len != strlen(value)) return 1;
+        if (el->dom == SRS_DOM_EXACT) kind = "domain";
+        else if (el->dom == SRS_DOM_SUFFIX) kind = "suffix";
+        else if (el->dom == SRS_DOM_WILDCARD && *value == '.') {
+            kind = "child";
+            ++value;
+        } else return 1;
+        if (strlen(value) > 253 || !dns_name_ok(value)) return 1;
+        for (const unsigned char *p = (const unsigned char *)value; *p; ++p)
+            if (*p >= 128) return 1; // require A-labels on the DNS wire
+    }
+    int n = snprintf(out->data + out->size, LIST_CAP + 1 - out->size,
+                     "+ %s %s %s\n", kind, value, condition);
+    if (n < 0 || (size_t)n > LIST_CAP - out->size) return 1;
+    out->size += n;
+    return 0;
+}
+
+JNIEXPORT jbyteArray JNICALL JNI(readSrs)(JNIEnv *env, jclass cls, jbyteArray path) {
+    char *file = utf8(env, path);
+    struct list_output out = {0};
+    struct err error = {0};
+    jbyteArray result = NULL;
+    if (!file || srs_open(file, &out.set, &error) || srs_skipped(out.set)) goto done;
+    for (size_t i = 0; i < srs_clause_n(out.set); ++i) {
+        const struct srs_clause *cl = srs_clause(out.set, i);
+        if (cl->n_dom > 50000 || cl->n_v4 > 50000 || cl->n_v6 > 50000) goto done;
+        if (cl->pkg_n || cl->src_n || cl->kind == SRS_C_ALL ||
+            (cl->flags & (SRS_F_XDOM | SRS_F_XCIDR))) goto done;
+    }
+    out.data = malloc(LIST_CAP + 1);
+    if (out.data && !srs_walk(out.set, SRS_EL_DOMAIN | SRS_EL_CIDR, NULL, emit_item, &out, &error)
+        && out.size) result = bytes(env, out.data);
+done:
+    srs_release(out.set);
+    srs_cache_drop();
+    free(out.data);
+    free(file);
+    return result;
 }

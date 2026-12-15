@@ -1,41 +1,57 @@
 #include "dnsd_int.h"
 #include "mobile.h"
+#include "srs.h"
 #include <pthread.h>
+#include <ctype.h>
 
 #define MAX_RULES 512
+#define MAX_ITEMS 50000
+#define BUCKETS 65536
 #define CACHE_SIZE 4096
 #define WAYS 4
+
+// One immutable table per VPN process. Index 0 is the end of a bucket chain.
+// A list occupies one position regardless of the number of elements it owns.
+enum match { NETWORK, EXACT, SUFFIX, CHILD };
 struct route {
-    enum action act;
-    char domain[MAX_HOSTNAME];
-    int suffix, v6, bits;
-    uint8_t ip[16];
+    struct l4match filter;
+    unsigned next, order;
+    enum match kind;
+    int len, bits;
+    union { char *name; uint8_t ip[16]; };
 };
-static struct route rules[MAX_RULES];
+static struct route *items;
+static char *storage;
+static unsigned heads[BUCKETS], used;
+static uint8_t prefixes[2][129];
+static struct l4match filters[MAX_RULES];
+static enum action actions[MAX_RULES], fallback;
 static unsigned count;
-static enum action fallback;
 static struct flow_key dns;
 
-// Save only the earliest matching domain rule. An earlier CIDR still wins.
+// Remember the question, not just its first matching rule. The same address
+// can have different winners for TCP/443 and UDP/443.
 struct answer {
     uint8_t addr[16];
     int len;
-    unsigned rule;
+    char name[MAX_HOSTNAME];
     time_t expires;
 };
 static struct answer cache[CACHE_SIZE];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
-// Four slots per bucket. Prefer reusing an existing address, otherwise
-// evict the entry whose TTL ends first. Caller holds lock.
-static struct answer *slot(const unsigned char *addr, int len) {
-    unsigned hash = 0;
-    for (int i = 0; i < len; ++i) hash = hash * 16777619u ^ addr[i];
-    struct answer *base = cache + (hash % (CACHE_SIZE / WAYS)) * WAYS;
+static unsigned hash(const uint8_t *p, size_t n) {
+    unsigned h = 2166136261u;
+    while (n--) h = (h ^ *p++) * 16777619u;
+    return h;
+}
+
+static struct answer *slot(const uint8_t *ip, int len) {
+    struct answer *base = cache + (hash(ip, len) % (CACHE_SIZE / WAYS)) * WAYS;
     struct answer *best = base;
     for (int i = 0; i < WAYS; ++i) {
         struct answer *a = base + i;
-        if (len == a->len && !memcmp(addr, a->addr, len)) return a;
+        if (len == a->len && !memcmp(ip, a->addr, len)) return a;
         if (a->expires < best->expires) best = a;
     }
     return best;
@@ -47,16 +63,20 @@ static time_t seconds(void) {
     return t.tv_sec;
 }
 
-static void learn(const void *ip, int len, unsigned rule, unsigned ttl) {
+static void learn(const void *ip, int len, const char *name, unsigned ttl) {
     struct answer *a = slot(ip, len);
-    if (rule == count || !ttl) {
+    if (!ttl) {
         if (len == a->len && !memcmp(ip, a->addr, len)) a->expires = 0;
         return;
     }
     memcpy(a->addr, ip, len);
     a->len = len;
     a->expires = seconds() + (ttl > 3600 ? 3600 : ttl);
-    a->rule = rule;
+    strcpy(a->name, name);
+}
+
+static void lower(char *s) {
+    for (; *s; ++s) *s = (char)tolower((unsigned char)*s);
 }
 
 void dns_learn(const unsigned char *data, size_t n) {
@@ -69,18 +89,10 @@ void dns_learn(const unsigned char *data, size_t n) {
     uint16_t type;
     int n4 = parse_response(data, n, name, sizeof name, &type, &end, a, 32, a6, 32, &n6);
     if (n4 < 0) return;
-    size_t length = strlen(name);
-    unsigned i;
-    for (i = 0; i < count; ++i) {
-        struct route *r = rules + i;
-        size_t m = strlen(r->domain);
-        if (!m || m > length) continue;
-        if (length != m && !(r->suffix && name[length-m-1] == '.')) continue;
-        if (!strcasecmp(name + length-m, r->domain)) break;
-    }
+    lower(name);
     pthread_mutex_lock(&lock);
-    for (int j = 0; j < n4; ++j) learn(&a[j].addr, 4, i, a[j].ttl);
-    for (int j = 0; j < n6; ++j) learn(a6[j].addr, 16, i, a6[j].ttl);
+    for (int j = 0; j < n4; ++j) learn(&a[j].addr, 4, name, a[j].ttl);
+    for (int j = 0; j < n6; ++j) learn(a6[j].addr, 16, name, a6[j].ttl);
     pthread_mutex_unlock(&lock);
 }
 
@@ -92,48 +104,108 @@ static enum action action_of(const char *s) {
     return INVALID;
 }
 
-// One immutable policy per VPN process. Never silently ignore an invalid rule.
+static unsigned network_key(uint8_t *dst, const uint8_t *ip, int len, int bits) {
+    int b = bits / 8, rem = bits % 8;
+    if (dst != ip) memcpy(dst, ip, len);
+    if (rem) dst[b++] &= (uint8_t)(0xffu << (8-rem));
+    memset(dst+b, 0, len-b);
+    return (hash(dst, len) ^ bits) % BUCKETS;
+}
+
+static int insert(char *kind, char *value, char *condition) {
+    if (used >= MAX_ITEMS || !*value) return -1;
+    struct route *r = items + ++used;
+    r->order = count-1;
+    if (condition && l4_from_text(condition, strlen(condition), &r->filter)) return -1;
+    unsigned bucket;
+    if (!strcmp(kind,"cidr")) {
+        char *bits = strchr(value, '/'), *end;
+        if (!bits || !isdigit((unsigned char)bits[1])) return -1;
+        *bits++ = 0;
+        int v6 = strchr(value, ':') != NULL;
+        long prefix = strtol(bits, &end, 10);
+        if (*end || prefix < 0 || prefix > (v6 ? 128 : 32) ||
+            inet_pton(v6 ? AF_INET6 : AF_INET, value, r->ip) != 1) return -1;
+        r->bits = (int)prefix;
+        r->len = v6 ? 16 : 4;
+        prefixes[v6][prefix] = 1;
+        bucket = network_key(r->ip, r->ip, r->len, r->bits);
+    } else {
+        if (!strcmp(kind,"domain")) r->kind = EXACT;
+        else if (!strcmp(kind,"suffix")) r->kind = SUFFIX;
+        else if (!strcmp(kind,"child")) r->kind = CHILD;
+        else return -1;
+        if (strlen(value) > 253 || !dns_name_ok(value)) return -1;
+        lower(value);
+        r->name = value;
+        bucket = hash((uint8_t *)value, strlen(value)) % BUCKETS;
+    }
+    r->next = heads[bucket];
+    heads[bucket] = used;
+    return 0;
+}
+
+// Legacy "direct domain x" or "direct list udp/443" followed by one or
+// more "+ suffix x -" lines. Per-element SRS and list filters are ANDed.
 int policy_init(char *lines, const char *resolver) {
     if (inet_pton(AF_INET, resolver, &dns.dst) != 1) return -1;
-    count = 0;
+    free(items);
+    free(storage);
+    size_t n = 1;
+    for (char *p = lines; *p; ++p) if (*p == '\n') ++n;
+    if (n > MAX_ITEMS + MAX_RULES + 2) { items = NULL; storage = NULL; return -1; }
+    items = calloc(n+1, sizeof *items);
+    storage = strdup(lines);
+    if (!items || !storage) return -1;
+    count = used = 0;
     memset(cache, 0, sizeof cache);
-    char *save, *line = strtok_r(lines, "\n", &save);
+    memset(heads, 0, sizeof heads);
+    memset(prefixes, 0, sizeof prefixes);
+    memset(filters, 0, sizeof filters);
+    char *save, *line = strtok_r(storage, "\n", &save);
     fallback = action_of(line);
     if (!fallback) return -1;
+    int list = 0, empty = 0;
     while ((line = strtok_r(NULL, "\n", &save))) {
-        if (count == MAX_RULES) return -1;
-        struct route *r = rules + count++;
-        memset(r, 0, sizeof *r);
         char *kind = strchr(line, ' ');
         if (!kind) return -1;
         *kind++ = 0;
         char *value = strchr(kind, ' ');
         if (!value) return -1;
         *value++ = 0;
-        r->act = action_of(line);
-        if (!r->act || !*value) return -1;
-        if (!strcmp(kind,"cidr")) {
-            char *bits = strchr(value, '/'), *end;
-            if (!bits || !bits[1]) return -1;
-            *bits++ = 0;
-            r->v6 = strchr(value, ':') != NULL;
-            long prefix = strtol(bits, &end, 10);
-            if (*end || prefix < 0 || prefix > (r->v6 ? 128 : 32) ||
-                inet_pton(r->v6 ? AF_INET6 : AF_INET, value, r->ip) != 1) return -1;
-            r->bits = (int)prefix;
-        } else {
-            r->suffix = !strcmp(kind,"suffix");
-            if ((!r->suffix && strcmp(kind,"domain")) || strlen(value) > 253 ||
-                !dns_name_ok(value)) return -1;
-            strcpy(r->domain, value);
+        if (!strcmp(line, "+")) {
+            char *condition = strchr(value, ' ');
+            if (!list || !condition) return -1;
+            *condition++ = 0;
+            if (insert(kind, value, condition)) return -1;
+            empty = 0;
+            continue;
         }
+        if (empty || count >= MAX_RULES || !(actions[count] = action_of(line))) return -1;
+        ++count;
+        list = empty = !strcmp(kind, "list");
+        if (list) {
+            if (l4_from_text(value, strlen(value), &filters[count-1])) return -1;
+        } else if (insert(kind, value, NULL)) return -1;
     }
-    return 0;
+    return empty ? -1 : 0;
 }
 
 void dns_target(struct flow_key *key) {
     key->v6 = 0;
     key->dst = dns.dst;
+}
+
+static int allows(const struct l4match *m, const struct flow_key *key) {
+    if ((m->proto == CH_PROTO_UDP && key->proto != 17) ||
+        (m->proto == CH_PROTO_TCP && key->proto != 6)) return 0;
+    for (size_t i = 0; i < m->ports_n; ++i)
+        if (m->ports[i].lo <= key->dport && key->dport <= m->ports[i].hi) return 1;
+    return !m->ports_n;
+}
+
+static int matches(const struct route *r, const struct flow_key *key) {
+    return allows(filters+r->order, key) && allows(&r->filter, key);
 }
 
 enum action lookup(const struct flow_key *key) {
@@ -143,13 +215,29 @@ enum action lookup(const struct flow_key *key) {
     pthread_mutex_lock(&lock);
     struct answer a = *slot(ip, len);
     pthread_mutex_unlock(&lock);
-    unsigned limit = (a.len == len && !memcmp(ip, a.addr, len) && a.expires > seconds())
-                     ? a.rule : count;
-    for (unsigned i = 0; i < limit; ++i) {
-        struct route *r = rules + i;
-        if (r->domain[0] || r->v6 != key->v6) continue;
-        int b = r->bits / 8, rem = r->bits % 8;
-        if (!memcmp(ip, r->ip, b) && (!rem || !((ip[b] ^ r->ip[b]) >> (8-rem)))) return r->act;
+    unsigned best = count;
+    if (a.len == len && !memcmp(ip, a.addr, len) && a.expires > seconds()) {
+        for (char *p = a.name; p && best; ) {
+            unsigned h = hash((uint8_t *)p, strlen(p)) % BUCKETS;
+            for (unsigned i = heads[h]; i; i = items[i].next) {
+                struct route *r = items+i;
+                if (r->order >= best || r->kind == NETWORK ||
+                    r->kind == (p == a.name ? CHILD : EXACT)) continue;
+                if (!strcmp(r->name, p) && matches(r, key)) best = r->order;
+            }
+            p = strchr(p, '.');
+            if (p) ++p;
+        }
     }
-    return limit == count ? fallback : rules[limit].act;
+    for (int b = 0; b <= len*8 && best; ++b) {
+        if (!prefixes[len == 16][b]) continue;
+        uint8_t net[16];
+        unsigned h = network_key(net, ip, len, b);
+        for (unsigned i = heads[h]; i; i = items[i].next) {
+            struct route *r = items+i;
+            if (r->order < best && r->len == len && r->bits == b &&
+                !memcmp(net, r->ip, len) && matches(r, key)) best = r->order;
+        }
+    }
+    return best == count ? fallback : actions[best];
 }

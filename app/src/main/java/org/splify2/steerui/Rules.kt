@@ -1,35 +1,19 @@
 package org.splify2.steerui
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
-private val actions = mapOf("proxy" to "Узел", "direct" to "Напрямую", "block" to "Блок")
+internal val actions = mapOf("proxy" to "Прокси", "direct" to "Напрямую", "block" to "Блок")
 private val types = mapOf("domain" to "Домен", "suffix" to "Суффикс", "cidr" to "IP/CIDR")
 
 @Composable
-private fun Options(values: Map<String, String>, selected: String, onChange: (String) -> Unit) {
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        values.forEach { (key, label) ->
-            FilterChip(selected == key, { onChange(key) }, { Text(label) })
-        }
-    }
-}
-
-@Composable
-internal fun Rules(m: MobileModel) {
+internal fun Rules(m: MobileModel, lists: () -> Unit, dns: () -> Unit) {
     val c = m.config
     var edit by remember { mutableStateOf<Int?>(null) }
     var apps by remember { mutableStateOf(false) }
@@ -38,53 +22,48 @@ internal fun Rules(m: MobileModel) {
         rules.add(i + step, rules.removeAt(i))
         m.update(c.copy(rules = rules))
     }
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 16.dp)) {
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(An.row),
+        contentPadding = PaddingValues(bottom = 16.dp)) {
         item {
-            Panel {
+            Card {
                 Heading("По умолчанию")
-                Options(actions, c.fallback) { m.update(c.copy(fallback = it)) }
-                HorizontalDivider()
-                Row(Modifier.fillMaxWidth().clickable { apps = true }.padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
+                SegmentedControl(actions, c.fallback) { m.update(c.copy(fallback = it)) }
+                Divider()
+                Row(Modifier.fillMaxWidth().tap { apps = true }, verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Heading("Приложения")
-                        Hint((if (c.only) "Только выбранные" else "В обход VPN") + " · ${c.apps.size}")
+                        Heading("Приложения · ${c.apps.size}")
+                        Hint(if (c.only) "Только выбранные" else "В обход VPN")
                     }
-                    Icon(Icons.Default.ChevronRight, "Настроить")
+                    Glyph(R.drawable.an_right)
+                }
+                Row(Modifier.fillMaxWidth().tap(click = dns), verticalAlignment = Alignment.CenterVertically) {
+                    Heading("DNS", Modifier.weight(1f))
+                    Code(c.dns, Modifier.padding(end = 8.dp))
+                    Glyph(R.drawable.an_right)
                 }
             }
         }
         item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Heading("Порядок правил", Modifier.weight(1f))
-                TextButton({ edit = c.rules.size }, enabled = c.rules.size < 512) {
-                    Icon(Icons.Default.Add, null)
-                    Text("Добавить")
-                }
+                Button("Добавить", icon = R.drawable.an_plus, enabled = c.rules.size < 512) { edit = c.rules.size }
             }
-            Hint("Срабатывает первое совпадение. Домены определяются по ответам DNS.")
+            Hint("Срабатывает первое совпадение. Нажмите на правило, чтобы изменить его",
+                Modifier.padding(vertical = 8.dp))
         }
         itemsIndexed(c.rules) { index, rule ->
-            Panel {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f).clickable { edit = index }) {
-                        Heading("${index + 1}. ${rule.pattern}")
-                        Hint("${types[rule.kind]}  →  ${actions[rule.action]}")
-                    }
-                    IconButton({ move(index, -1) }, enabled = index > 0) {
-                        Icon(Icons.Default.KeyboardArrowUp, "Выше")
-                    }
-                    IconButton({ move(index, 1) }, enabled = index < c.rules.lastIndex) {
-                        Icon(Icons.Default.KeyboardArrowDown, "Ниже")
-                    }
-                    IconButton({ edit = index }) { Icon(Icons.Default.Edit, "Изменить") }
-                }
+            val list = if (rule.kind == "list") c.byId[rule.pattern] else null
+            val kind = if (list != null) "Список · ${list.content.count}" else types[rule.kind]
+            ListRow(list?.name ?: rule.pattern, "$kind → ${actions[rule.action]}", index + 1,
+                click = { edit = index }) {
+                IconButton(R.drawable.an_up, "Поднять правило", index > 0) { move(index, -1) }
+                IconButton(R.drawable.an_down, "Опустить правило", index < c.rules.lastIndex) { move(index, 1) }
             }
         }
     }
     if (apps) AppDialog(m) { apps = false }
     edit?.let { i ->
-        RuleDialog(c.rules.getOrNull(i), { edit = null }) { rule ->
+        RuleDialog(c, c.rules.getOrNull(i), { edit = null }, lists) { rule ->
             val list = c.rules.toMutableList()
             if (i < list.size) list.removeAt(i)
             if (rule != null) list.add(i, rule)
@@ -95,27 +74,42 @@ internal fun Rules(m: MobileModel) {
 }
 
 @Composable
-private fun RuleDialog(initial: Rule?, dismiss: () -> Unit, save: (Rule?) -> Unit) {
-    var kind by remember { mutableStateOf(initial?.kind ?: "suffix") }
-    var pattern by remember { mutableStateOf(initial?.pattern.orEmpty()) }
+private fun RuleDialog(c: Settings, initial: Rule?, dismiss: () -> Unit, lists: () -> Unit, save: (Rule?) -> Unit) {
+    val choices = c.lists.filter { it.content.count > 0 }
+    var useList by remember { mutableStateOf(initial?.kind == "list" || initial == null && choices.isNotEmpty()) }
+    var id by remember { mutableStateOf(initial?.takeIf { useList }?.pattern ?: choices.firstOrNull()?.id) }
+    var kind by remember { mutableStateOf(initial?.kind?.takeIf { it in types } ?: "suffix") }
+    var pattern by remember { mutableStateOf(if (useList) "" else initial?.pattern.orEmpty()) }
     var action by remember { mutableStateOf(initial?.action ?: "proxy") }
-    val valid = normalize(kind, pattern)
-    AlertDialog(onDismissRequest = dismiss, title = { Text("Правило") }, text = {
-        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Options(types, kind) { kind = it }
-            OutlinedTextField(pattern, { pattern = it }, singleLine = true,
-                label = { Text(if (kind == "cidr") "192.0.2.0/24" else "example.org") },
-                isError = valid == null && pattern.isNotEmpty())
-            if (kind == "suffix") Hint("Совпадает сам домен и все поддомены.")
-            if (kind == "cidr") Hint("IPv4 или IPv6 с длиной префикса.")
-            Options(actions, action) { action = it }
-            if (initial != null) TextButton({ save(null) }) {
-                Text("Удалить правило", color = MaterialTheme.colorScheme.error)
+    var deleting by remember { mutableStateOf(false) }
+    val valid = if (useList) choices.find { it.id == id }?.id else normalize(kind, pattern)
+    Sheet("Правило", dismiss, "Сохранить", enabled = valid != null,
+        save = { valid?.let { save(Rule(if (useList) "list" else kind, it, action)) } }) {
+        SegmentedControl(mapOf("list" to "Список", "single" to "Одна запись"),
+            if (useList) "list" else "single") { useList = it == "list" }
+        if (useList) {
+            if (choices.isEmpty()) {
+                Hint("Добавьте список или загрузите записи по URL")
+                Button("К спискам", tone = Tone.Secondary, click = lists)
             }
+            for (list in choices) {
+                ListRow(list.name, list.summary(), selected = list.id == id, click = { id = list.id }) {
+                    if (list.id == id) Glyph(R.drawable.an_check, colors.selectedInk)
+                }
+            }
+        } else {
+            SegmentedControl(types, kind) { kind = it }
+            Field(if (kind == "cidr") "Подсеть IPv4 или IPv6" else "Домен", pattern,
+                error = valid == null && pattern.isNotEmpty()) { pattern = it }
+            if (kind == "suffix") Hint("Сам домен и все поддомены")
+            if (kind == "cidr") Code("192.0.2.0/24 · 2001:db8::/32")
         }
-    }, confirmButton = {
-        TextButton({ valid?.let { save(Rule(kind, it, action)) } }, enabled = valid != null) { Text("Сохранить") }
-    }, dismissButton = { TextButton(dismiss) { Text("Отмена") } })
+        Heading("Действие")
+        SegmentedControl(actions, action) { action = it }
+        if (initial != null) Button("Удалить правило", tone = Tone.Danger) { deleting = true }
+    }
+    if (deleting && initial != null)
+        ConfirmDelete(c.byId[initial.pattern]?.name ?: initial.pattern, { deleting = false }) { save(null) }
 }
 
 @Composable
@@ -128,31 +122,23 @@ private fun AppDialog(m: MobileModel, dismiss: () -> Unit) {
         (m.installed + m.config.apps.map { Installed(it, it) }).distinctBy { it.id }
             .filter { it.label.contains(search, true) || it.id.contains(search, true) }
     }
-    AlertDialog(onDismissRequest = dismiss, title = { Text("Приложения · ${selected.size}") }, text = {
-        Column {
-            Options(mapOf("skip" to "В обход", "only" to "Только эти"), if (only) "only" else "skip") {
-                only = it == "only"
-            }
-            OutlinedTextField(search, { search = it }, label = { Text("Поиск приложений") }, singleLine = true)
-            LazyColumn(Modifier.heightIn(max = 320.dp)) {
-                items(list, key = { it.id }) { app ->
-                    val checked = app.id in selected
-                    Row(Modifier.fillMaxWidth().clickable {
-                        selected = if (checked) selected - app.id else selected + app.id
-                    }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked, onCheckedChange = null)
-                        Column(Modifier.padding(start = 10.dp)) {
-                            Heading(app.label)
-                            Text(app.id, style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                }
-            }
-        }
-    }, confirmButton = {
-        TextButton({
+    Sheet("Приложения · ${selected.size}", dismiss, "Сохранить", enabled = !only || selected.isNotEmpty(),
+        scroll = false, save = {
             m.update(m.config.copy(only = only, apps = selected))
             dismiss()
-        }, enabled = !only || selected.isNotEmpty()) { Text("Сохранить") }
-    }, dismissButton = { TextButton(dismiss) { Text("Отмена") } })
+        }) {
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(An.row)) {
+            item {
+                SegmentedControl(mapOf("skip" to "В обход", "only" to "Только эти"),
+                    if (only) "only" else "skip") { only = it == "only" }
+            }
+            item { Field("Поиск приложений", search) { search = it } }
+            items(list, key = { it.id }) { app ->
+                val checked = app.id in selected
+                ListRow(app.label, app.id, selected = checked, click = {
+                    selected = if (checked) selected - app.id else selected + app.id
+                }) { if (checked) Glyph(R.drawable.an_check, colors.selectedInk) }
+            }
+        }
+    }
 }

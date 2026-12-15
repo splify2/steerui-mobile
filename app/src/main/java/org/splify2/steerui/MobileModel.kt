@@ -16,6 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -44,6 +45,12 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
     var installed by mutableStateOf(listOf<Installed>())
     var available by mutableStateOf(false)
     var waiting by mutableStateOf(false)
+    var catalog by mutableStateOf(emptyList<CatalogEntry>())
+        private set
+    var refreshing by mutableStateOf<String?>(null)
+        private set
+    private var preparation: Job? = null
+    private var reconnecting = false
     val latency = mutableStateMapOf<String, Long>()
     val notices = Channel<String>(Channel.UNLIMITED)
     val pending get() = tunnel.ready && (config.selected != tunnel.active || config.fingerprint != tunnel.policy)
@@ -51,7 +58,8 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
     private var bound = false
     private var polling: Job? = null
     private var starting: Job? = null
-    private val writes = Channel<Pair<Settings, Boolean>>(Channel.UNLIMITED)
+    private data class Write(val value: Settings, val switch: Boolean, val done: CompletableDeferred<Boolean>? = null)
+    private val writes = Channel<Write>(Channel.UNLIMITED)
     private val responses = Messenger(Handler(Looper.getMainLooper()) { msg ->
         val data = msg.data
         when (msg.what) {
@@ -65,6 +73,10 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                 }
                 data.getStringArrayList("log")?.let { logs = it }
                 available = true
+                if (reconnecting && !tunnel.started) {
+                    reconnecting = false
+                    start()
+                }
             }
             FAILURE -> {
                 val text = data.getString("error").orEmpty()
@@ -103,9 +115,10 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                 return@launch
             }
             config = result.getOrThrow()
+            catalog = withContext(Dispatchers.IO) { readCatalog(app) }
             loaded = true
             var saved = config
-            for ((value, switch) in writes) {
+            for ((value, switch, done) in writes) {
                 val ok = withContext(Dispatchers.IO) { runCatching { value.save(app) }.isSuccess }
                 if (ok) {
                     saved = value
@@ -115,6 +128,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                     if (config === value) config = saved
                 }
                 if (config === value || (!ok && config === saved)) saving = false
+                done?.complete(ok)
             }
         }
     }
@@ -146,9 +160,77 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
             .onFailure { available = false }
     }
 
+    fun refresh(list: Destination) {
+        if (refreshing != null || waiting || list.url.isEmpty()) return
+        viewModelScope.launch {
+            refreshing = list.id
+            try {
+                val result = withContext(Dispatchers.IO) { list.download(app) }
+                if (config.byId[list.id] == list) update(mergeDownload(config, list, result))
+            } finally { refreshing = null }
+        }
+    }
+
+    private fun mergeDownload(base: Settings, old: Destination, result: Destination): Settings {
+        val next = base.replacing(result)
+        return if (next.withinLimits) next
+            else base.replacing(old.copy(error = "Превышен общий лимит списков"))
+    }
+
+    fun reconnect() {
+        if (!pending || saving || waiting || refreshing != null || config.node == null) return
+        reconnecting = true
+        request(STOP)
+    }
+
+    fun cancelPreparation() {
+        preparation?.cancel()
+    }
+
     fun start() {
-        if (saving || waiting || tunnel.started || config.node == null) return
+        if (saving || waiting || refreshing != null || tunnel.started || config.node == null) return
         waiting = true
+        preparation = viewModelScope.launch {
+            var launching = false
+            try {
+                val before = config
+                var next = before
+                val now = System.currentTimeMillis()
+                for (list in before.lists.filter { it.due(now) }) {
+                    refreshing = list.id
+                    val result = withContext(Dispatchers.IO) { list.download(app) }
+                    next = mergeDownload(next, list, result)
+                }
+                if (config !== before) {
+                    notice("Настройки изменились. Подключитесь снова")
+                    return@launch
+                }
+                // mutableStateOf uses structural equality: an identical repeated
+                // failure must not enqueue a write for an unpublished instance.
+                if (next != before) {
+                    // The VPN lives in a separate process. Wait for rename before starting it.
+                    val done = CompletableDeferred<Boolean>()
+                    config = next
+                    saving = true
+                    writes.send(Write(next, false, done))
+                    if (!done.await() || config !== next) return@launch
+                }
+                if (next.referenced.any { it.content.count == 0 }) {
+                    notice("Сначала загрузите списки из правил")
+                    return@launch
+                }
+                if (next.referenced.any { it.error.isNotEmpty() })
+                    notice("Не все списки обновились. Используем сохранённые записи")
+                launching = true
+                launchService()
+            } finally {
+                refreshing = null
+                if (!launching) waiting = false
+            }
+        }
+    }
+
+    private fun launchService() {
         logs = emptyList()
         try {
             app.startForegroundService(Intent(app, TunnelService::class.java))
@@ -166,9 +248,13 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
 
     fun update(next: Settings, switch: Boolean = false) {
         if (!loaded || config == next) return
+        if (!next.withinLimits) {
+            notice("Лимит списков и правил — 50 000 записей и 3 МиБ")
+            return
+        }
         config = next
         saving = true
-        writes.trySend(next to switch)
+        writes.trySend(Write(next, switch))
     }
 
     fun loadApps() {

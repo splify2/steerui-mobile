@@ -61,19 +61,52 @@ internal data class Settings(
     val fallback: String = "proxy",
     val dns: String = "1.1.1.1",
     val only: Boolean = false,
-    val apps: Set<String> = emptySet()
+    val apps: Set<String> = emptySet(),
+    val lists: List<Destination> = emptyList()
 ) {
     val node get() = nodes.firstOrNull { it.id == selected }
+    val byId = lists.associateBy { it.id }
+    val referenced = rules.filter { it.kind == "list" }.map { byId.getValue(it.pattern) }
+    val withinLimits get() = lists.size <= MAX_LISTS && rules.size <= 512 &&
+        lists.sumOf { it.content.count } <= ListParser.MAX_ITEMS &&
+        lists.sumOf { it.content.lines.length } <= ListParser.MAX_POLICY &&
+        rules.size - referenced.size + referenced.sumOf { it.content.count } <= ListParser.MAX_ITEMS &&
+        fallback.length + 1L + referenced.sumOf { it.content.lines.length.toLong() } +
+            rules.sumOf { it.action.length + it.kind.length + 3 +
+                if (it.kind == "list") byId.getValue(it.pattern).filter.length else it.pattern.length } <= ListParser.MAX_POLICY
     val policy get() = buildString {
+        require(withinLimits)
         appendLine(fallback)
-        for (r in rules) appendLine("${r.action} ${r.kind} ${r.pattern}")
+        for (r in rules) {
+            if (r.kind == "list") {
+                val list = byId.getValue(r.pattern)
+                require(list.content.count > 0)
+                appendLine("${r.action} list ${list.filter}")
+                append(list.content.lines)
+            } else appendLine("${r.action} ${r.kind} ${r.pattern}")
+        }
     }
-    val fingerprint = "$dns|$only|${apps.sorted()}|$policy".digest()
+    // Fingerprint small references on UI edits. Materialize the full policy only in :vpn.
+    val fingerprint = buildString {
+        appendLine("$dns|$only|${apps.sorted()}|$fallback")
+        for (r in rules) {
+            if (r.kind == "list") {
+                val list = byId.getValue(r.pattern)
+                appendLine("${r.action} list ${list.filter} ${list.content.hash}")
+            } else appendLine("${r.action} ${r.kind} ${r.pattern}")
+        }
+    }.digest()
+
+    fun replacing(list: Destination): Settings = copy(lists =
+        if (list.id in byId) lists.map { if (it.id == list.id) list else it } else lists + list)
+
     fun withNodes(next: List<Node>) = copy(nodes = next, selected =
         next.find { it.id == selected }?.id ?: next.firstOrNull()?.id.orEmpty())
 
     fun save(context: Context) {
-        val data = JSONObject().put("nodes", JSONArray(nodes.map { it.json() }))
+        require(withinLimits)
+        val data = JSONObject().put("version", 2).put("lists", JSONArray(lists.map { it.json() }))
+            .put("nodes", JSONArray(nodes.map { it.json() }))
             .put("selected", selected).put("urls", JSONArray(urls))
             .put("rules", JSONArray(rules.map { it.json() })).put("fallback", fallback)
             .put("dns", dns).put("only", only).put("apps", JSONArray(apps)).toString().toByteArray()
@@ -105,26 +138,34 @@ internal data class Settings(
                 },
                 json.getString("selected"), strings("urls"),
                 list("rules") { Rule(it.getString("kind"), it.getString("pattern"), it.getString("action")) },
-                json.getString("fallback"), json.getString("dns"), json.getBoolean("only"), strings("apps").toSet()
+                json.getString("fallback"), json.getString("dns"), json.getBoolean("only"), strings("apps").toSet(),
+                // v1 stored the same ordered single rules, without a list registry.
+                if (json.has("lists")) list("lists") { Destination.read(it) } else emptyList()
             )
         }
     }
 }
 
-private fun fetch(url: String): ByteArray {
+internal fun fetch(url: String, list: Boolean = false): ByteArray {
+    val start = System.nanoTime()
     val connection = URL(url).openConnection() as HttpURLConnection
     try {
         connection.connectTimeout = 10000
         connection.readTimeout = 15000
         connection.setRequestProperty("User-Agent", "SteerUI/0.1 (Android)")
-        require(connection.responseCode in 200..299)
+        val code = connection.responseCode
+        if (code !in 200..299 || list && code != 200) throw ListFailure("HTTP $code")
+        if (list && (connection.url.protocol != "https" || connection.contentType.orEmpty().startsWith("text/html", true)))
+            throw ListFailure("Нужен список по HTTPS")
         return connection.inputStream.use { input ->
             val output = java.io.ByteArrayOutputStream()
             val buffer = ByteArray(16384)
             while (true) {
+                if (list && System.nanoTime() - start > 20_000_000_000L)
+                    throw java.net.SocketTimeoutException()
                 val n = input.read(buffer)
                 if (n < 0) break
-                require(output.size() + n <= MAX_BYTES)
+                if (output.size() + n > MAX_BYTES) throw ListFailure("Файл больше 4 МиБ")
                 output.write(buffer, 0, n)
             }
             output.toByteArray()

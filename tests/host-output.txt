@@ -3,15 +3,18 @@ Steer be1f7662 · 440 files OK
 -- Generating done (0.0s)
 -- Build files have been written to: ../steerui-mobile/build/host
 [ 17%] Built target ngtcp2_android
-[ 18%] Building C object CMakeFiles/steerui.dir/policy.c.o
-[ 18%] Building C object CMakeFiles/steerui.dir/probe.c.o
-[ 18%] Building C object CMakeFiles/steerui.dir/bridge.c.o
-[ 18%] Building C object CMakeFiles/steerui.dir/router.c.o
-[ 19%] Building C object CMakeFiles/steerui.dir../steerui-mobile/tests/fixture.c.o
-[ 20%] Linking C shared library libsteerui.so
+[ 17%] Building C object CMakeFiles/steerui.dir/bridge.c.o
+[ 18%] Building C object CMakeFiles/steerui.dir../steerui-mobile/tests/fixture.c.o
+[ 19%] Linking C shared library libsteerui.so
 [100%] Built target steerui
 Certificate request self-signature ok
 subject=CN = peer.test
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::loadLibrary has been called by org.splify2.steerui.Core in an unnamed module (file:../steerui-mobile/build/host/)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+Text / SRS / ports / ordered lists + DNS + IPv4 + IPv6 OK
 WARNING: A restricted method in java.lang.System has been called
 WARNING: java.lang.System::loadLibrary has been called by org.splify2.steerui.Core in an unnamed module (file:../steerui-mobile/build/host/)
 WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
