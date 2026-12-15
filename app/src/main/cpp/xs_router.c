@@ -8,6 +8,8 @@
 #include "xsroute.h"
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
@@ -266,6 +268,15 @@ static void inbound(struct packet_router *m, struct route *table, struct datagra
 void *packet_loop(void *arg) {
     struct packet_router *m = arg;
     struct pollfd f[] = {{m->tun,POLLIN}, {m->direct,POLLIN}, {m->proxy,POLLIN}, {m->stop,POLLIN}};
+    // A VpnService TUN returns one packet per read. Drain a bounded burst
+    // per poll, leaving blocking descriptors and the AWG path unchanged.
+    int flags = fcntl(m->tun,F_GETFL);
+    int burst = !m->awg && flags>=0 && (flags&O_NONBLOCK) ? 32 : 1;
+    if (!m->awg) {
+        // AF_UNIX datagram capacity is set on the sending end.
+        int cap = 1<<20;
+        (void)setsockopt(m->proxy,SOL_SOCKET,SO_SNDBUF,&cap,sizeof cap);
+    }
     struct route *table = calloc(BUCKETS*WAYS, sizeof *table);
     uint8_t packet[65536];
     struct fragment_cache *cache=fragments_new();
@@ -277,8 +288,8 @@ void *packet_loop(void *arg) {
         for (int i=0; i<3; ++i) {
             if (!f[i].revents) continue;
             if (f[i].revents & (POLLERR|POLLNVAL|POLLHUP)) goto failed;
-            // Drain the nonblocking proxy pair without starving TUN, direct or stop.
-            for (int j=0; j<(i==2 ? 32 : 1); ++j) {
+            int budget = i==0 ? burst : i==2 ? 32 : 1;
+            for (int j=0; j<budget; ++j) {
                 ssize_t n;
                 do n=read(f[i].fd,packet,sizeof packet); while (n<0 && errno==EINTR);
                 if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) break;
