@@ -9,10 +9,10 @@ import javax.crypto.SecretKey
 
 private const val PROVIDER = "AndroidKeyStore"
 private fun keyStore() = KeyStore.getInstance(PROVIDER).apply { load(null) }
-private val Node.alias get() = "SteerUI.xs.$id"
+private val Node.alias get() = if (amnezia) "SteerUI.amnezia.$id" else "SteerUI.xs.$id"
 
 internal fun Node.vault(context: Context, create: Boolean = false): ProfileStore {
-    require(xs)
+    require(encrypted)
     val existing = keyStore().getKey(alias, null) as? SecretKey
     val secret = if (create) {
         check(existing == null)
@@ -23,16 +23,22 @@ internal fun Node.vault(context: Context, create: Boolean = false): ProfileStore
             generateKey()
         }
     } else checkNotNull(existing)
-    return ProfileStore(context.noBackupFilesDir, id, secret)
+    return if (amnezia) ProfileStore.amnezia(context.noBackupFilesDir, id, secret)
+        else ProfileStore(context.noBackupFilesDir, id, secret)
 }
 
 internal fun Node.erase(context: Context) {
-    require(xs)
+    require(encrypted)
     try { vault(context).delete() } finally { keyStore().deleteEntry(alias) }
 }
 
 internal inline fun <T> ByteArray.secret(block: (ByteArray) -> T): T =
     try { block(this) } finally { fill(0) }
+
+internal inline fun <T> Node.withEndpoint(context: Context, block: (ByteArray) -> T): T {
+    require(!packet)
+    return (if (amnezia) vault(context).read() else link.toByteArray()).secret(block)
+}
 
 internal data class XNode(val name: String, val label: String, val country: String, val kbps: Long,
                           val rtt: Long, val modes: Int, val load: Int, val selected: Boolean) {

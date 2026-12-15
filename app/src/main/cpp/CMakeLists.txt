@@ -91,7 +91,7 @@ set_source_files_properties("${XS}/xsbootstrap.c" "${XS}/xsservice.c" PROPERTIES
 # These units include the archived sources to access worker-owned state.
 list(REMOVE_ITEM SOURCES "${STEER}/src/proto/transport/trxmux.c" "${XS}/xsclient.c")
 add_library(steerui SHARED trace.c xmux_mobile.c hy_mobile.c xs_mobile.c pin.c ip_frag.c
-    xs_profile.c xs_router.c xs_run.c bridge.c router.c policy.c endpoint.c probe.c
+    amnezia_mobile.c xs_profile.c xs_router.c xs_run.c bridge.c router.c policy.c endpoint.c probe.c
     ${SOURCES} ${WOLF_FILES})
 target_include_directories(steerui PRIVATE ${INCLUDES} "${STEER}/build/wolfssl" "${wolfssl_SOURCE_DIR}" ${NG_INCLUDES})
 target_compile_definitions(steerui PRIVATE HAVE_CONFIG_H NGTCP2_STATICLIB WOLFSSL_USER_SETTINGS HAVE_ARGON2
@@ -124,7 +124,9 @@ if(STEER_HOST_TESTS AND NOT ANDROID)
     target_sources(steerui PRIVATE "${STEER}/../tests/idle.c" "${STEER}/../tests/fixture.c" "${STEER}/../tests/tls_peer.c")
     target_link_options(steerui PRIVATE -Wl,--wrap=setsockopt -Wl,--wrap=tls_cert_roots)
     target_link_options(steerui PRIVATE -Wl,--wrap=tr_dial_udp -Wl,--wrap=send -Wl,--wrap=recv)
-    target_sources(steerui PRIVATE "${STEER}/../tests/xs_fixture.c")
+    target_sources(steerui PRIVATE "${STEER}/../tests/xs_fixture.c" "${STEER}/../tests/awg_fixture.c")
+    set_source_files_properties("${STEER}/src/proto/awg/awgfd.c" PROPERTIES
+        COMPILE_OPTIONS "-include;${STEER}/../tests/awg_sockets.h")
     foreach(callback clock_gettime http_get_prepared socket connect xs_quic_profile xs_tcp_profile xs_session_start xs_session_stop
                      xs_session_send xs_session_recv xp_dial xp_probe)
         target_link_options(steerui PRIVATE "-Wl,--wrap=${callback}")

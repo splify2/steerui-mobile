@@ -178,7 +178,9 @@ struct iface_cfg {
     struct out_obfs obfs;
 };
 
+enum awg_mode { AWG_AUTO, AWG_USER, AWG_KERNEL };
 struct awg_cfg {
+    enum awg_mode mode;
     /* Путь к файлу awg-quick/wg-quick. Ключ спеки тот же, что у xsteer, — `conf`, и довод тот же:
      * ключи в спеке не живут. По умолчанию выводится из имени выхода (src/kinds/awg.c). */
     char conf[256];
@@ -277,6 +279,7 @@ struct out_keys {
     struct out_obfs obfs;       /* obfs.on — ключ задан и разобран */
     char sub_file[256];
     char conf[256];
+    char userspace[16];
     char opts_file[256];
     char domain[128];
     int stream, stream_port;
@@ -611,6 +614,7 @@ enum { DNSG_NONE = 0, DNSG_RACE = 1, DNSG_FAILOVER = 2 };
 struct spec_dns {
     /* DNS и правила LAN для клиентов Tailscale/ZeroTier, включая exit-node. Умолчание — 0. */
     int mesh_clients;
+    int map_disabled;               /* dns.export_map: false — запретить чтение связок через dns-map */
     long cache;                     /* записей кэша; 0 — кэша нет */
     /* Пределы срока жизни записи кэша, секунд: ответ живёт не меньше ttl_min и не дольше
      * ttl_max, отрицательный (NXDOMAIN, пустой ответ) — ttl_neg. Умолчания ставит разбор. */

@@ -1132,6 +1132,11 @@ static int p_output(struct v2 *x, const struct ynode *key, const struct ynode *v
             return fail(x, kk, "spec.key_owner_only", "%s: ключ %s есть только у %s", where, ks, kkey->owner);
         if (!strcmp(ks, "obfs")) {
             if (p_obfs(x, v, o.name, &k.obfs)) return -1;
+        } else if (!strcmp(ks, "userspace")) {
+            if (str_of(x, v, w, &sv)) return -1;
+            if (strlen(sv) >= sizeof k.userspace || !*sv)
+                return fail(x, v, "spec.awg_mode", "%s: нужен auto, required или off", w);
+            strcpy(k.userspace, sv);
         } else if (!strcmp(ks, "conf")) {
             if (str_of(x, v, w, &sv) || path_of(x, v, w, sv, k.conf, sizeof(k.conf))) return -1;
         } else if (!strcmp(ks, "strategy")) {
@@ -1656,6 +1661,11 @@ static int p_dns(struct v2 *x, const struct ynode *n) {
     }
     if ((v = ynode_get(n, "mesh_clients")) && bool_of(x, v, "dns.mesh_clients", &s->dns.mesh_clients))
         return -1;
+    if ((v = ynode_get(n, "export_map"))) {
+        int enabled;
+        if (bool_of(x, v, "dns.export_map", &enabled)) return -1;
+        s->dns.map_disabled = !enabled;
+    }
     if ((v = ynode_get(n, "traceroute_hops")) && bool_of(x, v, "dns.traceroute_hops", &s->traceroute_hops))
         return -1;
     if ((v = ynode_get(n, "cache")) && long_sk(x, v, "dns.cache", V2S_DNS, "cache", &s->dns.cache)) return -1;

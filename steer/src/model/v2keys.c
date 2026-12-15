@@ -123,6 +123,8 @@ static const struct v2key T[] = {
     /* ---- outputs: ключи видов (KK_*) ---------------------------------------------------- */
     { V2S_OUT, "obfs", VT_OBJ, 0, "WireGuard поверх поддельного TCP.", NULL, "{\"server\": \"192.0.2.1:443\", \"listen\": \"127.0.0.1:51821\"}",
       .sub = V2S_OBFS, .who = W_KK, .kk = KK_OBFS, .owner = "kind: interface" },
+    { V2S_OUT, "userspace", VT_STR, 0, "Исполнение туннеля. auto выбирает доступный модуль, на Android всегда userspace.",
+      "\"auto\"", "\"required\"", "auto|required|off", .who = W_KK, .kk = KK_USERSPACE, .owner = "kind: awg" },
     { V2S_OUT, "conf", VT_STR, VF_PATH, "Файл настройки в стиле wg; без ключа {etc}/<вид>/<имя>.conf.", NULL,
       "\"awg/x.conf\"", .who = W_KK, .kk = KK_CONF, .owner = "kind: awg" },
     { V2S_OUT, "strategy", VT_STR, VF_PATH, "Файл стратегии обхода DPI.", NULL, "\"recheck/strategy.json\"",
@@ -137,6 +139,7 @@ static const struct v2key T[] = {
     /* ---- dns ---------------------------------------------------------------------------- */
     { V2S_DNS, "mode", VT_STR, 0, "Режим доменных правил без своего resolve: поддельные адреса или настоящие.",
       "\"fakeip\"", "\"realip\"", "fakeip|realip" },
+    { V2S_DNS, "export_map", VT_BOOL, 0, "Разрешить локальное чтение связок имён и адресов через dns-map.", "true", "false" },
     { V2S_DNS, "cache", VT_INT, 0, "Записей в кэше ответов; 0 — кэша нет.", "0", "1000", .range = 1, .lo = 0, .hi = 100000 },
     { V2S_DNS, "cache_ttl", VT_OBJ, 0, "Пределы жизни записи кэша, секунды.", NULL, "{}", .sub = V2S_CACHE_TTL },
     { V2S_DNS, "upstream", VT_STR, 0, "Общий сервер для имён под правилами, у которых своего нет.", NULL, "\"dns1\"",

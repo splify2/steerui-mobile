@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "jni_mobile.h"
 #include "xs_router.h"
+#include "xsfd.h"
 #include "mobile.h"
 #include "httpc.h"
 #include "xsinvite.h"
@@ -17,6 +18,15 @@
 #include <stdlib.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
+
+// The mock hub never establishes a data channel. Supply a recovered
+// snapshot separately, after the real client has stopped.
+JNIEXPORT void JNICALL Java_XSteer_breakdown(JNIEnv *env,jclass cls) {
+    struct xs_fd_stats v={.up=1,.resets=8,.dropped=1744,.drops={1,2,3,4,5,6,7,1716},
+        .last_down_code=XS_DOWN_TIMEOUT,.last_down_conn=3,.last_down="Истекло время ожидания",
+        .channel_until=2000000000};
+    mobile_xs_snapshot(&v,2);
+}
 
 JNIEXPORT jboolean JNICALL Java_XSteer_vector(JNIEnv *env, jclass cls, jbyteArray link, jbyteArray pin) {
     char *text=utf8(env,link), *code=utf8(env,pin);

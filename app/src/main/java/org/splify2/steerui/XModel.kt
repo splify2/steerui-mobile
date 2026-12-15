@@ -15,7 +15,8 @@ internal data class XPath(
     val until: Long, val generation: Int, val transport: String, val choice: String,
     val mtu: Long, val target: Long, val serial: Long, val dropped: Long, val resets: Long,
     val queue: Long, val recovered: Long, val datagrams: Boolean, val tx: Long, val rx: Long,
-    val error: String?, val outage: Boolean, val fallback: Boolean, val onFail: String
+    val error: String?, val outage: Boolean, val fallback: Boolean, val onFail: String,
+    val lastDown: String, val losses: List<Pair<String, Long>>
 ) {
     companion object {
         fun from(data: Bundle): XPath? {
@@ -28,10 +29,16 @@ internal data class XPath(
                 3L -> "Не удалось записать профиль. Повторим позже"
                 else -> null
             }
+            val losses = listOf("Вне окна", "Повтор", "Истёк срок канала", "Расшифровка",
+                "Очередь", "UDP в ядре", "Запись в TUN", "Прочее").mapIndexedNotNull { i, label ->
+                v.getOrNull(18 + i)?.takeIf { it > 0 }?.let { label to it }
+            }
+            val lastDown = if (v.size >= 28 && v[26] != 0L)
+                "Последний обрыв · #${v[27]} [${v[26]}] ${names.getOrNull(2).orEmpty()}" else ""
             return XPath(names[0], names[1], v[1] == 1L, v[2], v[3], v[4], data.getInt("generation"),
                 data.getString("transport").orEmpty(), data.getString("choice").orEmpty(),
                 v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12] != 0L, v[13], v[14],
-                error, v[16] != 0L, v[17] != 0L, data.getString("on_fail").orEmpty())
+                error, v[16] != 0L, v[17] != 0L, data.getString("on_fail").orEmpty(), lastDown, losses)
         }
     }
 }

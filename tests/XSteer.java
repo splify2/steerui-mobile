@@ -17,6 +17,7 @@ public class XSteer {
     static native byte[] publicKey();
     static native byte[] exportDevice(byte[] profile);
     static native void routes();
+    static native void breakdown();
     static native int tun();
     static native int quicAttempts();
     static byte[] legacy;
@@ -34,6 +35,10 @@ public class XSteer {
     static ProfileStore store;
     static final AtomicInteger protects = new AtomicInteger(), saves = new AtomicInteger();
     static final AtomicInteger events = new AtomicInteger();
+    static final AtomicInteger messages = new AtomicInteger();
+    private void record(String line) {
+        if (line.startsWith("xsteer ")) messages.incrementAndGet();
+    }
     public void pathChanged() { events.incrementAndGet(); }
     public boolean protect(int fd) { protects.incrementAndGet(); return fd==allowed; }
     public boolean saveProfile(byte[] data) {
@@ -254,8 +259,8 @@ public class XSteer {
         long[] stats = new long[8];
         waitFor(() -> Core.xsStats(stats)[0].equals("a.lab.xst"));
         assert stats[4]==now+50000 && protects.get()>0;
-        long[] extended=new long[18];
-        Core.xsStats(extended);
+        long[] extended=new long[29];
+        assert Core.xsStats(extended).length==3 && messages.get()>0;
         assert extended[15]==2 && extended[16]==1 && extended[17]==0;
         waitFor(() -> events.get()>0);
         Core.xsFallback(true);
@@ -312,6 +317,13 @@ public class XSteer {
         t.join(5000);
         assert rc.get()==(args.length>1?0:3) : rc.get();
         assert !Core.xsRefresh();
+        breakdown();
+        String[] names=Core.xsStats(extended);
+        assert extended[0]==1 && extended[8]==1746 && extended[9]==8;
+        assert Arrays.equals(Arrays.copyOfRange(extended,18,29),
+            new long[]{1,2,3,4,5,6,9,1716,3,3,2000000000});
+        assert names[2].equals("Истекло время ожидания");
+        System.out.println("xsteer event log / last disconnect / eight drop counters including TUN OK");
         store.delete();
         Files.delete(dir);
         System.out.println("xs_run_fd_ex / protect refusal / selection / network / XSU2 renewal / " +

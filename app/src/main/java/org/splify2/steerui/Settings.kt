@@ -9,7 +9,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.IDN
-import java.net.Inet4Address
 import java.net.URL
 import java.security.MessageDigest
 
@@ -27,7 +26,16 @@ internal data class Node(
 ) {
     val id = link.digest()
     val xs get() = link.startsWith("xs-profile:")
-    val address get() = if (xs) xsChoice.ifEmpty { "Авто" } else if (':' in host) "[$host]:$port" else "$host:$port"
+    val amnezia get() = link.startsWith("amnezia-profile:")
+    val encrypted get() = xs || amnezia
+    val awg get() = amnezia && protocol == "awg"
+    val packet get() = xs || awg
+    val address get() = when {
+        xs -> xsChoice.ifEmpty { "Авто" }
+        awg -> "Профиль на устройстве"
+        ':' in host -> "[$host]:$port"
+        else -> "$host:$port"
+    }
     val title get() = name.ifBlank { address }
     fun json() = JSONObject().put("link", link).put("protocol", protocol).put("name", name)
         .put("host", host).put("port", port).put("source", source)
@@ -55,7 +63,7 @@ internal fun normalize(kind: String, input: String): String? = runCatching {
 
 internal fun validDns(value: String) = runCatching {
     val ip = InetAddresses.parseNumericAddress(value)
-    ip is Inet4Address && !ip.isLoopbackAddress && !ip.isAnyLocalAddress && !ip.isMulticastAddress
+    '%' !in value && !ip.isLoopbackAddress && !ip.isAnyLocalAddress && !ip.isMulticastAddress
 }.getOrDefault(false)
 
 internal data class Settings(
@@ -192,7 +200,8 @@ internal fun importNodes(text: String, url: String): List<Node> {
     for (line in raw.lineSequence()) {
         val link = line.trim()
         if (link.isEmpty() || link.length > 65536) continue
-        if (link.startsWith("xs://", true) || link.startsWith("xs2://", true)) continue
+        if (link.startsWith("xs://", true) || link.startsWith("xs2://", true) ||
+            link.startsWith("vpn://", true) || link.startsWith("{")) continue
         val data = Core.inspect(link.toByteArray()) ?: continue
         val (scheme, name, host, port) = data.map { it.decodeToString().filterNot(Char::isISOControl) }
         val node = Node(link, scheme, name, host, port, source)

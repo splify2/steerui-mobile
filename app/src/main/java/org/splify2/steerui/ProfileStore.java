@@ -15,23 +15,33 @@ import static java.nio.charset.StandardCharsets.US_ASCII;
 /** One authenticated document per node. The UI creates it, then only :vpn
  * replaces a live profile. A signed revocation replaces it with a tombstone. */
 public final class ProfileStore {
-    private static final int IV = 12, TAG = 16, MAX = 131072;
+    private static final int IV = 12, TAG = 16;
+    private final int max;
     private final File file;
     private final SecretKey key;
     private final byte[] aad;
 
     public ProfileStore(File dir, String id, SecretKey key) {
+        this(dir, id, key, "xs", 131072);
+    }
+
+    public static ProfileStore amnezia(File dir, String id, SecretKey key) {
+        return new ProfileStore(dir, id, key, "amnezia", 1024 * 1024);
+    }
+
+    private ProfileStore(File dir, String id, SecretKey key, String kind, int limit) {
         if (!id.matches("[0-9a-f]{64}")) throw new IllegalArgumentException();
-        this.file = new File(dir, "xs-" + id);
+        this.max = limit;
+        this.file = new File(dir, kind + "-" + id);
         this.key = key;
-        this.aad = ("SteerUI/xs/v1/" + id).getBytes(US_ASCII);
+        this.aad = ("SteerUI/" + kind + "/v1/" + id).getBytes(US_ASCII);
     }
 
     /** Empty plaintext means revoked, never an invitation or a usable profile. */
     public byte[] read() throws IOException, GeneralSecurityException {
-        if (file.length() > MAX + IV + TAG) throw new IOException();
+        if (file.length() > max + IV + TAG) throw new IOException();
         byte[] raw = Files.readAllBytes(file.toPath());
-        if (raw.length < IV + TAG || raw.length > MAX + IV + TAG) throw new IOException();
+        if (raw.length < IV + TAG || raw.length > max + IV + TAG) throw new IOException();
         Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
         c.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(8 * TAG, raw, 0, IV));
         c.updateAAD(aad);
@@ -39,7 +49,7 @@ public final class ProfileStore {
     }
 
     public void save(byte[] profile) throws IOException, GeneralSecurityException {
-        if (profile.length > MAX || profile.length == 0) throw new IOException();
+        if (profile.length > max || profile.length == 0) throw new IOException();
         write(profile);
     }
 

@@ -136,9 +136,11 @@ internal fun XScreen(m: MobileModel, node: Node, export: (Node) -> Unit) {
                         }
                         if (version2) Hint(if (node.bootstrap) "Bootstrap · доступ одобрен"
                             else "Сертификат устройства получен")
-                        if (active && m.tunnel.terminal == null) {
+                        if (active) {
                             Heading("Путь")
-                            if (path == null || !m.tunnel.ready) {
+                            if (m.tunnel.terminal != null) {
+                                Hint("Трафик остановлен")
+                            } else if (path == null || !m.tunnel.ready) {
                                 Hint(if (path?.outage == true) "Повторяем подключение" else "Подключаемся…")
                             } else {
                                 val exit = path.exit.ifBlank { "Хаб" }
@@ -147,12 +149,23 @@ internal fun XScreen(m: MobileModel, node: Node, export: (Node) -> Unit) {
                                 Hint("MTU ${path.mtu} · " + if (path.datagrams) "Поток и датаграммы" else "Поток")
                                 Hint("↑ ${amount(path.tx)} · ↓ ${amount(path.rx)}")
                                 if (path.target > 0) Hint("Целевая скорость · ${rate(path.target)}")
-                                Hint("Потери · ${path.dropped}   Обрывы · ${path.resets}")
                                 if (version2) {
                                     Hint("Очередь · ${latency(path.queue)}   Восстановлено · ${path.recovered}")
                                     if (path.serial > 0) Hint("Каталог № ${path.serial}")
                                 }
                             }
+                            if (path != null) {
+                                Hint("Потери · ${path.dropped}   Обрывы · ${path.resets}")
+                                if (path.lastDown.isNotEmpty()) Label(path.lastDown, style = type.small, ink = colors.warnInk)
+                                for ((label, count) in path.losses) {
+                                    Row(Modifier.fillMaxWidth()) {
+                                        Hint(label, Modifier.weight(1f))
+                                        Code(count.toString())
+                                    }
+                                }
+                            }
+                        }
+                        if (active && m.tunnel.terminal == null) {
                             Button("Перестроить путь", Modifier.fillMaxWidth(), Tone.Secondary,
                                 R.drawable.an_refresh) {
                                 m.rebuild()

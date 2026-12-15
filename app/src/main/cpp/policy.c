@@ -147,7 +147,8 @@ static int insert(char *kind, char *value, char *condition) {
 // Legacy "direct domain x" or "direct list udp/443" followed by one or
 // more "+ suffix x -" lines. Per-element SRS and list filters are ANDed.
 int policy_init(char *lines, const char *resolver) {
-    if (inet_pton(AF_INET, resolver, &dns.dst) != 1) return -1;
+    dns.v6 = inet_pton(AF_INET, resolver, &dns.dst) != 1;
+    if (dns.v6 && inet_pton(AF_INET6, resolver, dns.dst6) != 1) return -1;
     free(items);
     free(storage);
     size_t n = 1;
@@ -191,8 +192,8 @@ int policy_init(char *lines, const char *resolver) {
 }
 
 void dns_target(struct flow_key *key) {
-    key->v6 = 0;
-    key->dst = dns.dst;
+    key->v6 = dns.v6;
+    memcpy(key->dst6,dns.dst6,flow_alen(&dns));
 }
 
 static int allows(const struct l4match *m, const struct flow_key *key) {

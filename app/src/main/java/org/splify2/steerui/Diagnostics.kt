@@ -11,14 +11,17 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun Dns(m: MobileModel, dismiss: () -> Unit) {
     var dns by remember { mutableStateOf(m.config.dns) }
-    val valid = validDns(dns)
+    val xs = m.config.node?.xs == true
+    val valid = validDns(dns) && (!xs || ':' !in dns)
     Sheet("DNS через узел", dismiss, "Сохранить", enabled = valid, save = {
         m.update(m.config.copy(dns = dns))
         dismiss()
     }) {
-        Field("IPv4 резолвера", dns, error = !valid, mono = true) { dns = it.trim() }
+        Field(if (xs) "IPv4 резолвера" else "IPv4 или IPv6 резолвера", dns, error = !valid, mono = true) { dns = it.trim() }
         SegmentedControl(listOf("1.1.1.1", "8.8.8.8", "9.9.9.9").associateWith { it }, dns) { dns = it }
         Hint("Порт 53 идёт через узел. При прямом выходе из-за сбоя xsteer DNS тоже идёт напрямую")
+        if (m.config.node?.awg == true)
+            Hint("Укажите адрес из AllowedIPs того же семейства, что и Address в профиле. DNS из файла не применяется")
         Divider()
         Heading("Доменные правила")
         Hint("Steer помнит адреса A и AAAA из ответов UDP до конца TTL, максимум час. Для общего IP важен последний ответ")

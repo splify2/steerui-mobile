@@ -29,7 +29,7 @@ import java.net.InetAddress
 internal data class Tunnel(
     val started: Boolean = false, val ready: Boolean = false, val active: String = "",
     val policy: String = "", val up: Long = 0, val down: Long = 0, val blocked: Long = 0,
-    val path: XPath? = null, val terminal: String? = null
+    val path: XPath? = null, val terminal: String? = null, val awg: AwgPath? = null
 )
 internal data class Installed(val id: String, val label: String)
 
@@ -66,6 +66,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
     private var bound = false
     private var polling: Job? = null
     private var starting: Job? = null
+    private val settingsReady = CompletableDeferred<Boolean>()
     private data class Write(val value: Settings, val switch: Boolean, val done: CompletableDeferred<Boolean>? = null)
     private val writes = Channel<Write>(Channel.UNLIMITED)
     private val responses = Messenger(Handler(Looper.getMainLooper()) { msg ->
@@ -75,7 +76,11 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                 val s = data.getLongArray("stats") ?: return@Handler true
                 val previous = tunnel
                 tunnel = Tunnel(data.getBoolean("started"), s[0] == 1L, data.getString("active").orEmpty(),
-                    data.getString("policy").orEmpty(), s[1], s[2], s[3], XPath.from(data), data.getString("terminal"))
+                    data.getString("policy").orEmpty(), s[1], s[2], s[3], XPath.from(data), data.getString("terminal"),
+                    data.getLongArray("awg")?.let {
+                        AwgPath(data.getInt("mtu"), data.getInt("peers"), it[0], it[1], it[2],
+                            it[3] != 0L, it[4] != 0L)
+                    })
                 if (tunnel.path != null && (previous.active != tunnel.active ||
                     previous.path?.generation != tunnel.path?.generation))
                     config.nodes.find { it.id == tunnel.active }?.let(xs::load)
@@ -138,17 +143,19 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
             }
             if (result.isFailure) {
                 loadError = true
+                settingsReady.complete(false)
                 return@launch
             }
             config = result.getOrThrow()
             config.nodes.filter { it.xs }.forEach(xs::load)
             catalog = withContext(Dispatchers.IO) { readCatalog(app) }
             loaded = true
+            settingsReady.complete(true)
             var saved = config
             for ((value, switch, done) in writes) {
                 val ok = withContext(Dispatchers.IO) { runCatching { value.save(app) }.isSuccess }
                 if (ok) {
-                    val removed = saved.nodes.filter { old -> old.xs && value.nodes.none { it.id == old.id } }
+                    val removed = saved.nodes.filter { old -> old.encrypted && value.nodes.none { it.id == old.id } }
                     for (node in removed) {
                         xs.profiles.remove(node.id)
                         withContext(Dispatchers.IO) { runCatching { node.erase(app) } }
@@ -160,8 +167,8 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                     saved = value
                     val target = value.node
                     if (switch && tunnel.started && tunnel.active.isNotEmpty() && target != null &&
-                        target == config.node && canConnect) {
-                        when (TunnelSwitch.plan(tunnel.active, tunnel.path != null, target.id, target.xs,
+                        target == config.node && canConnect && dnsCompatible()) {
+                        when (TunnelSwitch.plan(tunnel.active, tunnel.path != null || tunnel.awg != null, target.id, target.packet,
                                 tunnel.terminal != null, tunnel.policy == value.fingerprint)) {
                             TunnelSwitch.LIVE -> request(SWITCH)
                             TunnelSwitch.RESTART -> if (!reconnecting) {
@@ -175,7 +182,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                     notice("Ошибка записи настроек")
                     if (config === value) {
                         config = saved
-                        for (node in value.nodes.filter { n -> n.xs && saved.nodes.none { it.id == n.id } }) {
+                        for (node in value.nodes.filter { n -> n.encrypted && saved.nodes.none { it.id == n.id } }) {
                             xs.profiles.remove(node.id)
                             withContext(Dispatchers.IO) { runCatching { node.erase(app) } }
                         }
@@ -245,8 +252,14 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
             else base.replacing(old.copy(error = "Превышен общий лимит списков"))
     }
 
+    private fun dnsCompatible(): Boolean {
+        if (config.node?.xs != true || ':' !in config.dns) return true
+        notice("Для xsteer выберите IPv4 в настройках DNS")
+        return false
+    }
+
     fun reconnect() {
-        if (!pending || saving || waiting || refreshing != null || !canConnect) return
+        if (!pending || saving || waiting || refreshing != null || !canConnect || !dnsCompatible()) return
         reconnecting = true
         request(STOP)
     }
@@ -257,6 +270,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
 
     fun start() {
         if (saving || waiting || refreshing != null || tunnel.started || !canConnect) return
+        if (!dnsCompatible()) return
         waiting = true
         preparation = viewModelScope.launch {
             var launching = false
@@ -277,11 +291,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                 // failure must not enqueue a write for an unpublished instance.
                 if (next != before) {
                     // The VPN lives in a separate process. Wait for rename before starting it.
-                    val done = CompletableDeferred<Boolean>()
-                    config = next
-                    saving = true
-                    writes.send(Write(next, false, done))
-                    if (!done.await() || config !== next) return@launch
+                    if (!saveAndWait(next) || config !== next) return@launch
                 }
                 if (next.referenced.any { it.content.count == 0 }) {
                     notice("Сначала загрузите списки из правил")
@@ -316,6 +326,14 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
     fun rebuild() { request(REBUILD) }
     fun refreshProfile() { request(REFRESH) }
 
+    private suspend fun saveAndWait(next: Settings): Boolean {
+        val done = CompletableDeferred<Boolean>()
+        config = next
+        saving = true
+        writes.send(Write(next, false, done))
+        return done.await()
+    }
+
     fun update(next: Settings, switch: Boolean = false) {
         if (!loaded || config == next) return
         if (!next.withinLimits) {
@@ -336,6 +354,32 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                     Installed(it.activityInfo.packageName, it.loadLabel(pm).toString())
                 }.filter { it.id != app.packageName }.distinctBy { it.id }.sortedBy { it.label.lowercase() }
             }
+        }
+    }
+
+    fun clipboardText(): String? = runCatching {
+        app.getSystemService(android.content.ClipboardManager::class.java)
+            ?.primaryClip?.getItemAt(0)?.text?.toString()
+    }.getOrNull()
+
+    fun importAmnezia(alias: String = "", read: () -> ByteArray) {
+        if (importing) return
+        importing = true
+        viewModelScope.launch {
+            try {
+                // OpenDocument may return after Android recreated the Activity and process.
+                if (!settingsReady.await()) return@launch
+                val room = MAX_NODES - config.nodes.size
+                val found = withContext(Dispatchers.IO) { storeAmnezia(app, read(), alias, room) }
+                val c = config
+                val next = c.copy(nodes = c.nodes + found,
+                    selected = if (tunnel.started || waiting) c.selected else found.first().id)
+                if (saveAndWait(next)) notice("Добавлено узлов · ${found.size}")
+            } catch (e: AmneziaFailure) {
+                notice(e.reason)
+            } catch (_: Exception) {
+                notice("Не удалось прочитать файл или сохранить профиль AmneziaVPN")
+            } finally { importing = false }
         }
     }
 
@@ -383,7 +427,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                                 val node = queue.next()
                                 latency[node.id] = -2
                                 latency[node.id] = withContext(Dispatchers.IO) {
-                                    Core.probe(node.link.toByteArray(), target)
+                                    runCatching { node.withEndpoint(app) { Core.probe(it, target) } }.getOrDefault(-1L)
                                 }
                             }
                         }

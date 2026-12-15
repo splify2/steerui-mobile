@@ -17,6 +17,16 @@ public final class Core {
     public static native long[] stats();
 
     // All profile buffers contain secrets. Never use them as a node URL or IPC payload.
+    /** Alternating UTF-8 scheme (awg/vless/ss) and private profile, or a safe core error. */
+    public static native byte[][] amneziaImport(byte[] input) throws IllegalArgumentException;
+    /** MTU, protocol label, peer count, then the numeric interface addresses. */
+    public static native String[] awgInfo(byte[] profile);
+    public static native int awgRun(Object vpn, int fd, byte[] profile, byte[] policy, byte[] dns);
+    public static native boolean awgNetworkChanged();
+    public static native void awgStop();
+    /** Inner IP bytes sent/received, failed TUN writes, peer outage, missing DNS route. */
+    public static native long[] awgStats();
+
     public static native byte[] xsImport(byte[] input, byte[] pin, boolean resume);
     /** IPv4 (host order), MTU, version, certificate end, default route, has catalogue. */
     public static native long[] xsInfo(byte[] profile);
@@ -32,7 +42,8 @@ public final class Core {
     public static native boolean xsNetworkChanged();
     public static native boolean xsRefresh();
     public static native void xsStop();
-    /** Returns exit and entry. Fills up, QUIC, kbps, RTT, expiry, MTU, delivery target, serial.
-     * Optional tail: drops, resets, queue us, recovered, datagrams, TX, RX, error, outage, direct. */
+    /** Returns exit, entry and last disconnect reason. Fills up, QUIC, kbps, RTT, expiry,
+     * MTU, delivery target, serial, drops, resets, queue us, recovered, datagrams, TX, RX,
+     * error, outage, direct, eight drop counters, disconnect code, connection ID, channel expiry. */
     public static native String[] xsStats(long[] values);
 }

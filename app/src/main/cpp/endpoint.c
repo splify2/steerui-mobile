@@ -1,4 +1,5 @@
 #include "mobile.h"
+#include "wipe.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,8 +12,10 @@ struct endpoint *parse_endpoint(const char *url) {
     if (!e) return NULL;
     atomic_init(&e->refs, 1);
     pthread_mutex_lock(&parser);
-    if (!strncmp(url, "vless://", 8)) {
-        if (vless_parse_url(url, &e->vl)) goto fail;
+    if (*url=='{' || !strncmp(url, "vless://", 8)) {
+        if (*url=='{') {
+            if (vless_parse_sub(url,&e->vl,1,NULL)!=1) goto fail;
+        } else if (vless_parse_url(url, &e->vl)) goto fail;
         e->dial = (struct dialer){&vless_dialer, &e->vl, 30};
         e->name = e->vl.name;
         e->host = e->vl.host;
@@ -37,12 +40,15 @@ struct endpoint *parse_endpoint(const char *url) {
     return e;
 fail:
     pthread_mutex_unlock(&parser);
-    free(e);
+    release_endpoint(e);
     return NULL;
 }
 
 void release_endpoint(struct endpoint *e) {
-    if (e && atomic_fetch_sub(&e->refs, 1) == 1) free(e);
+    if (e && atomic_fetch_sub(&e->refs, 1) == 1) {
+        steer_wipe(e,sizeof *e);
+        free(e);
+    }
 }
 
 // Steer invokes the daemon's optional health watcher even for a single node.

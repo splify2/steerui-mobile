@@ -5,6 +5,7 @@
 #include "srs.h"
 #include "dnsd_int.h"
 #include "err.h"
+#include "wipe.h"
 #include <jni.h>
 #include <pthread.h>
 #include <arpa/inet.h>
@@ -39,7 +40,7 @@ char *utf8(JNIEnv *env, jbyteArray input) {
     if (!s) return NULL;
     (*env)->GetByteArrayRegion(env, input, 0, n, (jbyte *)s);
     s[n] = 0;
-    if (memchr(s, 0, n)) { free(s); return NULL; }
+    if (memchr(s, 0, n)) { steer_wipe(s,n); free(s); return NULL; }
     return s;
 }
 jbyteArray bytes(JNIEnv *env, const char *s) {
@@ -52,6 +53,7 @@ static struct endpoint *endpoint(JNIEnv *env, jbyteArray link) {
     char *url = utf8(env, link);
     if (!url) return NULL;
     struct endpoint *node = parse_endpoint(url);
+    steer_wipe(url,strlen(url));
     free(url);
     return node;
 }

@@ -110,6 +110,7 @@ static int no_hub(void) {
     return 2;
 }
 
+int cmd_amnezia_import(const char *dir);
 int aggregate_main(int argc, char **argv);
 
 /* Менеджер плагинов (src/pluginmgr) — в steerd пакета steer-core, где есть HTTPS и проверка подписи.
@@ -275,6 +276,11 @@ int main(int argc, char **argv) {
     steer_set_keep_dir_of(plat_spec_resolve(a.spec));
     const char *spec = a.spec, *arg = a.npos ? a.pos[0] : NULL;
 
+    if (!strcmp(cmd, "amnezia-import")) return cmd_amnezia_import(arg);
+    if (!strcmp(cmd, "awg-userspace")) {
+        if (load_spec(spec,&cfg,&e)<0 || registry_assign(&cfg,&e)<0) err_die(&e);
+        return awg_run_output(&cfg,arg);
+    }
     if (!strcmp(cmd, "apply")) return cmd_apply(spec, a.dry_run);
     /* Карта nft для плагинов: таблица, базовые цепочки с приоритетами числом, слоты (steer-api.md, 5.1). */
     /* Схема спеки v2 (docs/spec-schema.md): таблицы ключей разбора, реестры видов и плагинов. */
@@ -392,11 +398,12 @@ int main(int argc, char **argv) {
         tabfmt_build(&cfg, stdout);
         return 0;
     }
-    /* Спеку обе не читают: соединения сопоставляются с выходами по реестру меток (метки
-     * ПРИМЕНЁННОЙ спеки — см. ctnl_conns_print), журнал отдаёт сам резолвер. --spec они
-     * принимают ради управляющего сокета, который передаёт его каждой подкоманде. */
+    /* Эти команды не читают спеку. Соединения сопоставляются с выходами по реестру
+     * меток применённой спеки (ctnl_conns_print), журнал и связки отдаёт сам резолвер.
+     * --spec принимают ради управляющего сокета. */
     if (!strcmp(cmd, "conns")) return ctnl_conns_print(stdout);
     if (!strcmp(cmd, "dns-log")) return dlog_print(stdout);
+    if (!strcmp(cmd, "dns-map")) return dmap_print(stdout, a.map.word);
     if (!strcmp(cmd, "needs-dnsd")) {
         /* ВСЕГДА 0 — решение владельца, и оно про устройство, а не про экономию.
          *

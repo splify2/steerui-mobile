@@ -28,7 +28,7 @@ static int forward(int fd, const uint8_t *p, size_t n) {
 #define BUCKETS 4096
 #define WAYS 8
 struct route {
-    uint32_t address, original;
+    uint8_t address[16], source[16], original[16], v6;
     uint16_t local, remote;
     uint8_t proto, action, fallback;
     time_t last;
@@ -37,32 +37,40 @@ struct route {
 
 // Keep a TCP flow on its original route even if a DNS answer expires.
 // For DNS the lookup key uses the actual resolver, original is for reverse NAT.
-static struct route *find_route(struct route *table, uint32_t address, uint16_t local,
-                                uint16_t remote, uint8_t proto, int create) {
-    unsigned hash = tun_mix32(address ^ ((unsigned)local << 16 | remote) ^ proto);
+static struct route *find_route(struct route *table, const struct flow_key *k, int create) {
+    size_t len=flow_alen(k);
+    uint32_t hash=((unsigned)k->sport << 16 | k->dport) ^ k->proto;
+    for (size_t i=0;i<len;i+=4) {
+        uint32_t word;
+        memcpy(&word,flow_dst_bytes(k)+i,4);
+        hash=tun_mix32(hash^word);
+    }
     struct route *base = table + (hash % BUCKETS) * WAYS, *empty = NULL;
     time_t now = steer_boot_ms()/1000;
     for (int i=0; i<WAYS; ++i) {
         struct route *r = base+i;
         if (r->action && now-r->last > (r->proto != 6 || r->closing ? 60 : 7200)) r->action=0;
         if (!r->action) { empty = r; continue; }
-        if (proto == r->proto && address == r->address && local == r->local && remote == r->remote) {
+        if (k->proto==r->proto && k->v6==r->v6 && k->sport==r->local && k->dport==r->remote &&
+            !memcmp(r->address,flow_dst_bytes(k),len) && !memcmp(r->source,flow_src_bytes(k),len)) {
             r->last = now;
             return r;
         }
     }
     if (!create || !empty) return NULL;
-    *empty = (struct route){.address=address, .local=local, .remote=remote, .proto=proto, .last=now};
+    *empty = (struct route){.v6=k->v6,.local=k->sport,.remote=k->dport,.proto=k->proto,.last=now};
+    memcpy(empty->address,flow_dst_bytes(k),len);
+    memcpy(empty->source,flow_src_bytes(k),len);
     return empty;
 }
 
 static unsigned get16(const uint8_t *p) { return p[0]*256u+p[1]; }
 
 // RFC 1624, updating the IPv4 checksum and the TCP/UDP pseudo-header.
-static void adjust(uint8_t *sum, const uint8_t *old, const uint8_t *next, int udp) {
+static void adjust(uint8_t *sum, const uint8_t *old, const uint8_t *next, int len, int udp) {
     if (udp && !get16(sum)) return;
     unsigned s = 65535-get16(sum);
-    for (int i=0; i<4; i+=2) s += 65535-get16(old+i)+get16(next+i);
+    for (int i=0; i<len; i+=2) s += 65535-get16(old+i)+get16(next+i);
     while (s>>16) s=(s&65535)+(s>>16);
     s ^= 65535;
     if (!s && udp) s=65535;
@@ -70,13 +78,15 @@ static void adjust(uint8_t *sum, const uint8_t *old, const uint8_t *next, int ud
     sum[1]=s;
 }
 
-static void translate(uint8_t *p, int offset, uint32_t address) {
-    const uint8_t *ip = (const uint8_t *)&address;
-    if (!memcmp(p+offset, ip, 4)) return;
-    int udp = p[9] == 17;
-    adjust(p+10, p+offset, ip, 0);
-    adjust(p+(p[0]&15)*4+(udp ? 6 : 16), p+offset, ip, udp);
-    memcpy(p+offset, ip, 4);
+static void translate(uint8_t *p, int inbound, const uint8_t *ip, int udp) {
+    int v6=p[0]>>4==6, len=v6?16:4;
+    uint8_t *old=p+(v6?8:12)+(inbound?0:len);
+    if (!memcmp(old,ip,len)) return;
+    int hl=v6?40:(p[0]&15)*4;
+    if (v6 && p[6]==44) hl+=8;
+    if (!v6) adjust(p+10,old,ip,len,0);
+    adjust(p+hl+(udp?6:16),old,ip,len,udp);
+    memcpy(old,ip,len);
 }
 
 static void reject(int tun, const struct flow_key *k, const uint8_t *p, size_t n, size_t off) {
@@ -98,12 +108,52 @@ static void reject(int tun, const struct flow_key *k, const uint8_t *p, size_t n
 // Steer policy. Never reinterpret an invalid TCP/UDP header as raw IP.
 static int parse(const struct datagram *d, struct flow_key *k, size_t *off) {
     const uint8_t *p=d->ip;
+    if (p[0]>>4==6 && d->len>=48 && p[6]==58 && get16(p+4)+40==d->len) {
+        k->v6=1;
+        k->proto=58;
+        memcpy(k->src6,p+8,16);
+        memcpy(k->dst6,p+24,16);
+        *off=40;
+        return 1;
+    }
     if (p[0]>>4==6 || p[9]==6 || p[9]==17) return !ip_parse(p,d->len,k,off) && !k->frag;
     k->proto=p[9];
     memcpy(&k->src,p+12,4);
     memcpy(&k->dst,p+16,4);
     *off=(p[0]&15)*4;
     return k->proto!=1 || d->len>=*off+8;
+}
+
+// Do not count unrouteable packets as uploaded. Peer selection (longest
+// prefix) and inbound source authentication are performed by awg_run_fd.
+static int allowed(struct packet_router *m, const struct flow_key *k) {
+    if (!m->awg) return !k->v6 && xs_src_ok(&m->peer,ntohl(k->dst));
+    int family=k->v6?AF_INET6:AF_INET;
+    const struct awg_conf *c=m->awg;
+    size_t i=0;
+    for (;i<c->addr_n;i++)
+        if (c->addr[i].family==family && !memcmp(c->addr[i].addr,flow_src_bytes(k),flow_alen(k))) break;
+    if (i==c->addr_n) return 0;
+    const uint8_t *ip=flow_dst_bytes(k);
+    for (i=0;i<c->aips_n;i++) {
+        const struct awg_prefix *a=c->aips+i;
+        unsigned n=a->cidr/8, bits=a->cidr%8;
+        if (a->family==family && !memcmp(a->addr,ip,n) &&
+            (!bits || !((a->addr[n]^ip[n])>>(8-bits)))) return 1;
+    }
+    return 0;
+}
+
+int awg_dns_allowed(struct packet_router *m) {
+    struct flow_key k={0};
+    dns_target(&k);
+    for (size_t i=0;i<m->awg->addr_n;i++) {
+        const struct awg_prefix *a=m->awg->addr+i;
+        if (a->family!=(k.v6?AF_INET6:AF_INET)) continue;
+        memcpy(k.src6,a->addr,flow_alen(&k));
+        return allowed(m,&k);
+    }
+    return 0;
 }
 
 static void outbound(struct packet_router *m, struct route *table, struct datagram *d) {
@@ -114,21 +164,20 @@ static void outbound(struct packet_router *m, struct route *table, struct datagr
     struct flow_key orig=k;
     trace_start(&orig,d->len-off);
     enum action act;
-    if (k.v6) {
+    if (k.v6 && !m->awg) {
         // xs_conf (including AllowedIPs) and the hub support IPv4 only.
         act = lookup(&k) == DIRECT ? DIRECT : BLOCK;
     } else {
-        if (k.src != m->local) return;
-        uint32_t original = k.dst;
+        if (!m->awg && k.src != m->local) return;
         if (k.dport == 53) dns_target(&k);
         int syn = k.proto == 6 && (k.tcp_flags & TCP_SYN);
-        struct route *r = find_route(table,k.dst,k.sport,k.dport,k.proto,syn || k.proto!=6);
-        if (!r || (r->action && r->original != original)) act = BLOCK;
+        struct route *r = k.v6==orig.v6 ? find_route(table,&k,syn || k.proto!=6) : NULL;
+        if (!r || (r->action && memcmp(r->original,flow_dst_bytes(&orig),flow_alen(&orig)))) act = BLOCK;
         else {
             if (!r->action || syn || k.proto!=6) {
-                r->original = original;
+                memcpy(r->original,flow_dst_bytes(&orig),flow_alen(&orig));
                 r->action = lookup(&k);
-                if (r->action == PROXY && !xs_src_ok(&m->peer, ntohl(k.dst))) r->action=BLOCK;
+                if (r->action == PROXY && !allowed(m,&k)) r->action=BLOCK;
                 r->fallback = r->action==PROXY && (k.proto==6 || k.proto==17) &&
                     atomic_load(&m->outage) && atomic_load(&m->allow_direct);
             }
@@ -139,7 +188,7 @@ static void outbound(struct packet_router *m, struct route *table, struct datagr
             if (act == BLOCK || (k.tcp_flags & TCP_RST)) r->action=0;
             else if (syn) r->closing=0;
             else if (k.tcp_flags & TCP_FIN) r->closing=1;
-            if (act == PROXY && k.dport==53) translate(p,16,k.dst);
+            if (act == PROXY && k.dport==53) translate(p,0,flow_dst_bytes(&k),k.proto==17);
         }
     }
     trace_route(&orig,act);
@@ -151,47 +200,67 @@ static void outbound(struct packet_router *m, struct route *table, struct datagr
         int mtu = atomic_load(&m->mtu);
         if (mtu > 0 && send_datagram_fd(m->proxy,d,mtu)) {
             atomic_fetch_add(&uploaded,d->len-off);
+            if (m->awg) atomic_fetch_add(&m->tx,d->len);
             if (d->len>off) trace_sent(&orig);
         } else atomic_fetch_add(&blocked,1);
-    } else if (k.proto==6 || k.proto==17) reject(m->tun,&k,p,d->len,off);
+    } else if (k.proto==6 || k.proto==17) reject(m->tun,&orig,p,d->len,off);
     else atomic_fetch_add(&blocked,1);
 }
 
 // ICMP errors can come from an intermediate router. Match the quoted
 // outbound flow, including its ports, before admitting such a packet.
-static struct route *quoted(struct route *table, const uint8_t *ip, size_t n, uint32_t local) {
-    if (n<28 || ip[0]>>4!=4 || memcmp(ip+12,&local,4) || (get16(ip+6)&8191)) return NULL;
-    unsigned hl=(ip[0]&15)*4;
+static struct route *quoted(struct route *table, const uint8_t *ip, size_t n, const struct flow_key *outer) {
+    struct flow_key k={.v6=outer->v6};
+    if (k.v6) {
+        if (n<48 || ip[0]>>4!=6) return NULL;
+        k.proto=ip[6];
+        memcpy(k.src6,ip+8,16);
+        memcpy(k.dst6,ip+24,16);
+    } else {
+        if (n<28 || ip[0]>>4!=4 || (get16(ip+6)&8191)) return NULL;
+        k.proto=ip[9];
+        memcpy(&k.src,ip+12,4);
+        memcpy(&k.dst,ip+16,4);
+    }
+    if (memcmp(flow_src_bytes(&k),flow_dst_bytes(outer),flow_alen(&k))) return NULL;
+    unsigned hl=k.v6?40:(ip[0]&15)*4;
     if (hl<20 || hl+8>n) return NULL;
-    uint32_t dst;
-    memcpy(&dst,ip+16,4);
-    int ports=ip[9]==6 || ip[9]==17;
-    return find_route(table,dst,ports?get16(ip+hl):0,ports?get16(ip+hl+2):0,ip[9],0);
+    if (k.proto==6 || k.proto==17) {
+        k.sport=get16(ip+hl);
+        k.dport=get16(ip+hl+2);
+    }
+    return find_route(table,&k,0);
 }
 
 static void inbound(struct packet_router *m, struct route *table, struct datagram *d) {
     struct flow_key k = {0};
     size_t off;
     uint8_t *p=d->ip;
-    if (!parse(d,&k,&off) || k.v6 || k.dst!=m->local || !xs_src_ok(&m->peer,ntohl(k.src))) return;
+    if (!parse(d,&k,&off)) return;
+    if (!m->awg && (k.v6 || k.dst!=m->local || !xs_src_ok(&m->peer,ntohl(k.src)))) return;
+    struct flow_key orig={.v6=k.v6,.proto=k.proto,.sport=k.dport,.dport=k.sport};
+    memcpy(orig.src6,flow_dst_bytes(&k),flow_alen(&k));
+    memcpy(orig.dst6,flow_src_bytes(&k),flow_alen(&k));
     struct route *r;
-    if (k.proto==1 && (p[off]==3 || p[off]==11 || p[off]==12))
-        r=quoted(table,p+off+8,d->len-off-8,m->local);
-    else r=find_route(table,k.src,k.dport,k.sport,k.proto,0);
+    if ((!k.v6 && k.proto==1 && (p[off]==3 || p[off]==11 || p[off]==12)) ||
+        (k.v6 && k.proto==58 && p[off]<128))
+        r=quoted(table,p+off+8,d->len-off-8,&k);
+    else r=find_route(table,&orig,0);
     if (!r || r->action!=PROXY || r->fallback) return;
     if (k.tcp_flags & TCP_RST) r->action=0;
     else if (k.tcp_flags & TCP_FIN) r->closing=1;
     if (k.sport == 53) {
         if (k.proto == 17) dns_learn(p+off,get16(p+off-4)-8);
-        translate(p,12,r->original);
+        translate(p,1,r->original,k.proto==17);
     }
     if (send_datagram_fd(m->tun,d,65535)) {
         atomic_fetch_add(&downloaded,d->len-off);
+        if (m->awg) atomic_fetch_add(&m->rx,d->len);
         if (d->len>off || (k.tcp_flags&TCP_RST)) {
-            struct flow_key orig={.src=m->local,.dst=r->original,.proto=k.proto,.sport=k.dport,.dport=k.sport};
+            memcpy(orig.dst6,r->original,flow_alen(&orig));
             trace_result(&orig,k.tcp_flags&TCP_RST);
         }
-    }
+    } else atomic_fetch_add(&m->tun_failed,1);
 }
 
 void *packet_loop(void *arg) {
@@ -208,14 +277,18 @@ void *packet_loop(void *arg) {
         for (int i=0; i<3; ++i) {
             if (!f[i].revents) continue;
             if (f[i].revents & (POLLERR|POLLNVAL|POLLHUP)) goto failed;
-            ssize_t n = read(f[i].fd,packet,sizeof packet);
-            if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
-            if (n <= 0) goto failed;
-            if (i==1) { forward(m->tun,packet,n); continue; }
-            struct datagram d={.ip=packet,.len=n};
-            if (packet[0]>>4!=6 && !collect_ipv4(cache,&d,i==2)) continue;
-            if (!i) outbound(m,table,&d);
-            else inbound(m,table,&d);
+            // Drain the nonblocking proxy pair without starving TUN, direct or stop.
+            for (int j=0; j<(i==2 ? 32 : 1); ++j) {
+                ssize_t n;
+                do n=read(f[i].fd,packet,sizeof packet); while (n<0 && errno==EINTR);
+                if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) break;
+                if (n<=0) goto failed;
+                if (i==1) { forward(m->tun,packet,n); continue; }
+                struct datagram d={.ip=packet,.len=n};
+                if (packet[0]>>4!=6 && !collect_ipv4(cache,&d,i==2)) continue;
+                if (!i) outbound(m,table,&d);
+                else inbound(m,table,&d);
+            }
         }
     }
 failed:

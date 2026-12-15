@@ -395,6 +395,7 @@ static int output_flow(FILE *f, struct err *e, const struct output *o, const str
         if (k->keys_of) k->keys_of(o, &kk);
         fs(&w, "kind", k->name);
         if (out_has_device(o) && o->device[0] && !kk.device_derived) fs(&w, "device", o->device);
+        if (kk.userspace[0]) fs(&w, "userspace", kk.userspace);
         if (kk.conf[0]) fpath(&w, "conf", kk.conf);
         if (kk.opts_file[0]) fpath(&w, "strategy", kk.opts_file);
         if (kk.obfs.on) {
@@ -586,8 +587,9 @@ static int spec_print_v2_body(FILE *f, const struct spec *s, struct err *e, stru
 
     size_t named_up = 0;
     for (size_t i = 0; i < s->dns.up_n; i++) named_up += !s->dns.up[i].inl;
-    if (s->traceroute_hops || s->dns.mesh_clients || s->dns.cache || named_up || s->dns.boot_n) {
+    if (s->traceroute_hops || s->dns.mesh_clients || s->dns.map_disabled || s->dns.cache || named_up || s->dns.boot_n) {
         fputs("\ndns:\n", f);
+        if (s->dns.map_disabled) fputs("  export_map: false\n", f);
         if (s->dns.mesh_clients) fputs("  mesh_clients: true\n", f);
         if (s->traceroute_hops) fputs("  traceroute_hops: true\n", f);
         if (s->dns.cache) {

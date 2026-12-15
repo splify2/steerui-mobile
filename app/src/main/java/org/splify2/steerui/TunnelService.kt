@@ -44,6 +44,9 @@ class TunnelService : VpnService() {
     private var active = ""
     private var policy = ""
     @Volatile private var activeXs: Node? = null
+    @Volatile private var activeAwg: Node? = null
+    private var awgMtu = 0
+    private var awgPeers = 0
     // Owned by the serial worker. A second tap can precede the UI update.
     private var appliedXs: Node? = null
     @Volatile private var store: ProfileStore? = null
@@ -149,8 +152,13 @@ class TunnelService : VpnService() {
             putString("policy", policy)
             putString("terminal", terminalError)
             putBoolean("trace", trace)
+            if (activeAwg != null) {
+                putInt("mtu", awgMtu)
+                putInt("peers", awgPeers)
+                putLongArray("awg", Core.awgStats())
+            }
             activeXs?.let { node ->
-                val xs = LongArray(18)
+                val xs = LongArray(29)
                 putStringArray("path", Core.xsStats(xs))
                 putLongArray("xs", xs)
                 putInt("generation", generation)
@@ -210,16 +218,24 @@ class TunnelService : VpnService() {
                     val config = Settings.read(this)
                     val node = requireNotNull(config.node)
                     main.post { if (!stopping) setTrace(config.trace) }
-                    if (node.xs) runXs(config, node) else {
-                        captureStderr()
-                        val device = establish(config, node, null)
-                        val rc = Core.run(this, device.fd, node.link.toByteArray(),
-                            config.policy.toByteArray(), config.dns.toByteArray())
-                        main.post { fail("Стек Steer завершился с кодом $rc") }
+                    when {
+                        node.xs -> runXs(config, node)
+                        node.awg -> runAwg(config, node)
+                        else -> {
+                            captureStderr()
+                            val rc = node.withEndpoint(this) { endpoint ->
+                                val device = establish(config, node)
+                                Core.run(this, device.fd, endpoint, config.policy.toByteArray(), config.dns.toByteArray())
+                            }
+                            main.post { fail("Стек Steer завершился с кодом $rc") }
+                        }
                     }
                 } catch (_: Exception) {
-                    main.post { fail(if (activeXs == null) "Не удалось создать VPN"
-                        else "Проверьте профиль, ноду и транспорт xsteer") }
+                    main.post { fail(when {
+                        activeXs != null -> "Проверьте профиль, ноду и транспорт xsteer"
+                        activeAwg != null -> "Не удалось открыть профиль AWG или создать VPN"
+                        else -> "Не удалось прочитать узел или создать VPN"
+                    }) }
                 }
             }
         } catch (_: Exception) {
@@ -228,12 +244,17 @@ class TunnelService : VpnService() {
         return START_NOT_STICKY
     }
 
-    private fun establish(config: Settings, node: Node, profile: XProfile?): ParcelFileDescriptor {
+    private fun establish(config: Settings, node: Node, mtu: Int = 1500,
+                          addresses: List<String> = emptyList()): ParcelFileDescriptor {
         require(!config.only || config.apps.isNotEmpty())
-        val builder = Builder().setSession("SteerUI").setMtu(profile?.mtu ?: 1500)
-            .addAddress(profile?.address ?: "10.89.0.2", 32).addAddress("fd59:57ee::2", 128)
+        val builder = Builder().setSession("SteerUI").setMtu(mtu)
             .addRoute("0.0.0.0", 0).addRoute("::", 0)
             .addDnsServer(config.dns).setBlocking(false)
+        for (ip in addresses.distinct()) builder.addAddress(ip, if (':' in ip) 128 else 32)
+        // Capture both families even on a single-stack profile. Only explicit
+        // direct rules may use a family missing from the packet tunnel.
+        if (addresses.none { ':' !in it }) builder.addAddress("10.89.0.2", 32)
+        if (addresses.none { ':' in it }) builder.addAddress("fd59:57ee::2", 128)
         // Keep endpoint bootstrap, subscriptions and probes outside the VPN.
         if (config.only) {
             require(packageName !in config.apps)
@@ -270,6 +291,11 @@ class TunnelService : VpnService() {
     }
 
     private fun updateNotification() {
+        activeAwg?.let { node ->
+            val label = if (Core.awgStats()[3] != 0L) "Пиры не отвечают · ${node.title}" else node.title
+            startForeground(1, notification(label))
+            return
+        }
         val node = activeXs ?: return
         val values = LongArray(18)
         Core.xsStats(values)
@@ -293,6 +319,25 @@ class TunnelService : VpnService() {
         return ok
     }
 
+    private fun runAwg(config: Settings, node: Node) {
+        activeAwg = node
+        val rc = node.vault(this).read().secret { profile ->
+            val info = requireNotNull(Core.awgInfo(profile))
+            awgMtu = info[0].toInt()
+            awgPeers = info[2].toInt()
+            val device = establish(config, node, awgMtu, info.drop(3))
+            Core.awgRun(this, device.fd, profile, config.policy.toByteArray(), config.dns.toByteArray())
+        }
+        main.post {
+            when {
+                stopping -> finishService()
+                rc == 2 -> fail("Проверьте профиль и ключи AWG")
+                rc == 4 -> fail("Android не исключил UDP-сокет AWG из VPN")
+                else -> fail("Канал AWG недоступен. Проверьте сеть и адрес пира")
+            }
+        }
+    }
+
     private fun runXs(config: Settings, node: Node) {
         activeXs = node
         Core.xsFallback(node.onFail == "direct")
@@ -308,7 +353,7 @@ class TunnelService : VpnService() {
             profile to node.configure(data)
         }
         val rc = configured.secret {
-            val device = establish(config, node, info)
+            val device = establish(config, node, info.mtu, listOf(info.address))
             Core.xsRun(this, device.fd, it, config.policy.toByteArray(), config.dns.toByteArray())
         }
         if (rc == 3) {
@@ -328,7 +373,11 @@ class TunnelService : VpnService() {
     private fun rebuild() {
         switches.execute {
             Core.networkChanged()
-            val ok = activeXs == null || Core.xsNetworkChanged()
+            val ok = when {
+                activeXs != null -> Core.xsNetworkChanged()
+                activeAwg != null -> Core.awgNetworkChanged()
+                else -> true
+            }
             main.post { record(if (ok) "Перестраиваем путь" else "Путь пока недоступен") }
         }
     }
@@ -340,7 +389,8 @@ class TunnelService : VpnService() {
             val ok = runCatching {
                 when {
                     node == null -> false
-                    xs == null -> !node.xs && Core.change(node.link.toByteArray())
+                    activeAwg != null -> node.id == activeAwg?.id
+                    xs == null -> !node.packet && node.withEndpoint(this) { Core.change(it) }
                     node.id != xs.id -> false
                     node.xsTransport != xs.xsTransport ->
                         Core.xsReconfigure(node.xsTransport.toByteArray(), node.xsChoice.choiceBytes())
@@ -367,7 +417,7 @@ class TunnelService : VpnService() {
                 if (ok && node != null) {
                     if (node.xs) activeXs = node.copy(onFail = activeXs?.onFail ?: node.onFail)
                     active = node.id
-                    if (node.xs) updateNotification() else startForeground(1, notification(node.title))
+                    if (node.packet) updateNotification() else startForeground(1, notification(node.title))
                     record("Узел изменён")
                 } else {
                     send(Message.obtain(null, FAILURE).apply {
@@ -389,8 +439,8 @@ class TunnelService : VpnService() {
             data.putString("revoked", revoked)
         })
         // Closing Android's last TUN descriptor restores the system
-        // default route. A fatal xsteer error must not do that silently.
-        if (activeXs != null && tun != null && !stopping) {
+        // default route. A fatal packet tunnel error must not do that silently.
+        if ((activeXs != null || activeAwg != null) && tun != null && !stopping) {
             terminalError = reason
             startForeground(1, notification("Трафик остановлен · $reason"))
             snapshot()
@@ -407,7 +457,12 @@ class TunnelService : VpnService() {
     private fun shutdown() {
         if (stopping) return
         stopping = true
-        if (activeXs == null || terminalError != null) finishService() else Core.xsStop()
+        when {
+            terminalError != null -> finishService()
+            activeAwg != null -> Core.awgStop()
+            activeXs != null -> Core.xsStop()
+            else -> finishService()
+        }
     }
 
     private fun finishService() {

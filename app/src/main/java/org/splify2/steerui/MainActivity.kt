@@ -26,6 +26,14 @@ import java.util.Locale
 class MainActivity : ComponentActivity() {
     private val model by viewModels<MobileModel>()
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private val amnezia = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) model.importAmnezia { applicationContext.readAmnezia(uri) }
+    }
+
+    private fun importFile() {
+        runCatching { amnezia.launch(arrayOf("*/*")) }
+            .onFailure { model.notice("Не удалось открыть выбор файла") }
+    }
     private val export = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) {
         model.xs.finishExport(it)
     }
@@ -42,7 +50,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { Andromeda { SteerApp(model, ::prepareVpn, ::exportProfile) } }
+        setContent { Andromeda { SteerApp(model, ::prepareVpn, ::exportProfile, ::importFile) } }
     }
     override fun onStart() { super.onStart(); model.attach() }
     override fun onStop() { model.detach(); super.onStop() }
@@ -98,7 +106,7 @@ private fun ApplyPill(model: MobileModel) {
 }
 
 @Composable
-private fun SteerApp(model: MobileModel, connect: () -> Unit, export: (Node) -> Unit) {
+private fun SteerApp(model: MobileModel, connect: () -> Unit, export: (Node) -> Unit, importFile: () -> Unit) {
     var page by rememberSaveable { mutableIntStateOf(0) }
     var dns by rememberSaveable { mutableStateOf(false) }
     var notice by remember { mutableStateOf("") }
@@ -115,13 +123,14 @@ private fun SteerApp(model: MobileModel, connect: () -> Unit, export: (Node) -> 
                 horizontalArrangement = Arrangement.spacedBy(An.inline),
                 verticalAlignment = Alignment.CenterVertically) {
                 Label(if (page == 0) "SteerUI" else tabs[page].first, Modifier.weight(1f), type.title)
-                if (page == 0) Badge("Steer 2.6.0 RC") else {
+                if (page == 0) Badge("Steer 2.7.0 RC") else {
                     val t = model.tunnel
                     StatusDot(t.ready, t.started && t.terminal == null || model.waiting)
                     Hint(when {
                         t.terminal != null -> "Трафик остановлен"
                         t.path?.fallback == true -> "Прямой выход"
                         t.path?.outage == true -> "Нет связи с хабом"
+                        t.awg?.outage == true -> "Пиры не отвечают"
                         t.ready -> "VPN включён"
                         t.started || model.waiting -> "Подключение"
                         else -> "VPN выключен"
@@ -132,7 +141,7 @@ private fun SteerApp(model: MobileModel, connect: () -> Unit, export: (Node) -> 
                 model.loadError -> Hint("Не удалось прочитать settings.json. Файл сохранён без изменений")
                 !model.loaded -> Skeleton()
                 page == 0 -> Home(model, connect, { page = 1 }, { page = 2 }, { dns = true })
-                page == 1 -> Nodes(model)
+                page == 1 -> Nodes(model, importFile)
                 page == 2 -> Rules(model, { page = 3 }, { dns = true })
                 page == 3 -> Lists(model) { page = 2 }
                 else -> Journal(model)
@@ -168,6 +177,8 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
         t.terminal != null -> "Трафик остановлен"
         t.path?.fallback == true -> "Трафик идёт напрямую"
         t.path?.outage == true -> "Нет связи с хабом"
+        t.awg?.outage == true -> "Пиры не отвечают"
+        t.ready && t.awg != null -> "Туннель готов"
         t.ready -> "VPN подключён"
         preparing -> "Обновление списков"
         t.started || m.waiting -> "Подключение…"
@@ -205,6 +216,17 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
                 }
             } else Hint("Добавьте ссылку на узел или подписку")
             if (current?.xs == true) XSummary(m, current, profile)
+            if (current?.awg == true) {
+                Hint("Через узел идут только сети из AllowedIPs. Для остальных нужны правила прямого выхода")
+                t.awg?.let { path ->
+                    Hint("Пиров · ${path.peers}   MTU · ${path.mtu}")
+                    Hint("В туннель ↑ ${amount(path.tx)} · Из туннеля ↓ ${amount(path.rx)}")
+                    if (path.failed > 0) Hint("Ошибок записи в TUN · ${path.failed}")
+                    if (path.dnsBlocked) Label("Нет маршрута к DNS. Выберите резолвер из AllowedIPs для адреса профиля",
+                        ink = colors.warnInk)
+                    if (path.outage) Label("Ждём ответа пиров. Прямые правила продолжают работать", ink = colors.warnInk)
+                }
+            }
             Button(action, Modifier.fillMaxWidth(), if (t.ready) Tone.Secondary else Tone.Primary,
                 if (current == null && !t.started) R.drawable.an_plus else R.drawable.an_power,
                 enabled = m.available && (t.started || preparing || !m.saving && !m.waiting && m.refreshing == null)) {
@@ -224,7 +246,7 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
                     Button("Перестроить", Modifier.weight(1f), Tone.Secondary, R.drawable.an_refresh, click = m::rebuild)
             }
         }
-        if (t.started && current?.xs == false)
+        if (t.started && t.terminal == null && current?.xs == false)
             Button("Перестроить путь", Modifier.fillMaxWidth(), Tone.Secondary, R.drawable.an_refresh, click = m::rebuild)
         Card {
             Heading("Трафик за сеанс")
@@ -234,7 +256,7 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
             }
             Divider()
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Hint(if (t.path != null) "Отклонено пакетов" else "Заблокировано потоков", Modifier.weight(1f))
+                Hint(if (t.path != null || t.awg != null) "Отклонено пакетов" else "Заблокировано потоков", Modifier.weight(1f))
                 Code(t.blocked.toString())
             }
         }

@@ -69,7 +69,11 @@ static const struct cli_flag FLAGS[] = {
     {"--no-stream",  NULL, NULL,        "выключить режим потока там, где он задан спекой"},
     {"--stream-port", NULL, "ПОРТ",     "порт хаба для режима потока (по умолчанию порт из "
                                         "Endpoint)"},
-    {"--name",      NULL, "ИМЯ",        "имя доступа: попадает во фрагмент ссылки после решётки"},
+    {"--name",      NULL, "ДОМЕН",      "полное имя без учёта регистра"},
+    {"--ip",        NULL, "АДРЕС",      "IPv4 или IPv6, в том числе настоящий адрес за fake-IP"},
+    {"--channel",   NULL, "ИМЯ",        "имя доменного канала, как в dns-log"},
+    {"--limit",     NULL, "ЧИСЛО",      "сколько связок отдать на странице (1–128, по умолчанию 64)"},
+    {"--cursor",    NULL, "КУРСОР",     "продолжить с next предыдущей страницы"},
 };
 static const size_t FLAGS_N = sizeof FLAGS / sizeof FLAGS[0];
 
@@ -105,6 +109,17 @@ static const struct cli_cmd CMDS[] = {
  "on_fail, пока он не поднимется. Команду исполняет демон; без демона — само ядро.",
  "--spec --state-dir", 2, 0, 0, 0, 0},
 
+{"amnezia-import", "Маршрутизация", "[КАТАЛОГ]",
+ "разобрать vpn:// или .conf со стандартного ввода",
+ "Без каталога показывает виды выходов. С абсолютным путём к существующему каталогу\n"
+ "создаёт файлы 0600 и печатает outputs в JSON. Существующие файлы не заменяет.",
+ "", 0, 0, 0, 0, 1},
+
+{"awg-userspace", "Маршрутизация", "<выход>",
+ "пакетный туннель WireGuard или AmneziaWG на TUN",
+ "Помощник выхода awg. В обычной работе его запускает супервизор.",
+ "--spec --state-dir", 1, 0, 0, 0, 0},
+
 {"supervise", "Маршрутизация", "",
  "поднять и держать процессы выходов (туннели по подписке, xsteer, obfs, tgws, warp)",
  "Поднимает по процессу на каждый выход спеки, которому он нужен, и перезапускает\n"
@@ -130,7 +145,7 @@ static const struct cli_cmd CMDS[] = {
 
 {"daemon", "Маршрутизация", "",
  "демон ядра: управляющий сокет, спека в памяти, события",
- "Держит спеку в памяти и слушает unix-сокет: status, explain, conns, dns-log и файлы\n"
+ "Держит спеку в памяти и слушает unix-сокет: status, explain, conns, dns-log, dns-map и файлы\n"
  "списков отвечает сам, apply, check, reload, diag, vless-nodes, vless-probe и sub-check\n"
  "исполняет подкомандой, не останавливая остальных; subscribe оставляет соединение\n"
  "открытым и шлёт события (спека применена или не прочитана, выход переключён). С\n"
@@ -301,6 +316,13 @@ static const struct cli_cmd CMDS[] = {
  "его спрашивали и когда последний раз. Журнал живёт только в памяти работающего\n"
  "резолвера и отдаётся им по запросу; резолвер не запущен — «running»: false.",
  "--spec --state-dir", 0, 0, 0, 0, 0},
+
+{"dns-map", "Диагностика", "",
+ "связки имён и адресов real-IP и fake-IP работающего резолвера, JSON",
+ "Для локального монитора. Фильтры действуют вместе. Пока next не null, повторяйте\n"
+ "запрос с --cursor и теми же фильтрами, даже если страница пуста. Схема 1 в docs/ctl.md.\n"
+ "Имена раскрывают активность сети. Выдачу отключает dns.export_map: false.",
+ "--spec --state-dir --name --ip --channel --limit --cursor", 0, 0, 0, 0, 0},
 
 {"needs-dnsd", "Диагностика", "",
  "код 0, если резолвер надо поднимать (сейчас — всегда)",
@@ -709,7 +731,10 @@ void cli_parse(const struct cli_cmd *cmd, int argc, char **argv, int from,
         }
         if      (!strcmp(f->name, "--spec"))       out->spec = val;
         else if (!strcmp(f->name, "--state-dir"))  out->state_dir = val;
-        else if (!strcmp(f->name, "--name"))       out->name = val;
+        else if (!strcmp(cmd->name, "dns-map")) {
+            if (dmap_query_add(&out->map, f->name, val))
+                cli_die("dns-map: слишком длинный запрос");
+        }
         else if (!strcmp(f->name, "--kind"))       out->kind = val;
         else if (!strcmp(f->name, "--config"))     out->config = val;
         else if (!strcmp(f->name, "--device"))     out->device = val;

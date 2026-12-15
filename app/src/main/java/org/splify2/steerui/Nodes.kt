@@ -9,7 +9,7 @@ import androidx.compose.ui.unit.dp
 import java.net.URL
 
 @Composable
-internal fun Nodes(m: MobileModel) {
+internal fun Nodes(m: MobileModel, importFile: () -> Unit) {
     val c = m.config
     var adding by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<Node?>(null) }
@@ -26,7 +26,7 @@ internal fun Nodes(m: MobileModel) {
                 Button(if (m.importing) "Импорт…" else "Импорт", Modifier.weight(1f),
                     icon = R.drawable.an_plus, enabled = !m.importing) { adding = true }
                 Button(if (m.testing) "Замер…" else "Замер 204", Modifier.weight(1f), Tone.Secondary,
-                    R.drawable.an_gauge, enabled = !m.testing && visible.any { !it.xs }) { m.test(visible.filterNot { it.xs }) }
+                    R.drawable.an_gauge, enabled = !m.testing && visible.any { !it.packet }) { m.test(visible.filterNot { it.packet }) }
             }
         }
         if (c.nodes.isNotEmpty()) item {
@@ -43,14 +43,19 @@ internal fun Nodes(m: MobileModel) {
         if (c.nodes.isEmpty()) item {
             Card {
                 Heading("Добавьте первый узел")
-                Hint("Вставьте ссылки или укажите URL подписки")
+                Hint("Вставьте ссылки, укажите URL подписки или откройте файл .conf")
+                Hint("AmneziaVPN · AmneziaWG · WireGuard")
                 Hint("xsteer 1 и 2 · VLESS · Hysteria2 · Trojan · Shadowsocks · VMess · SOCKS5")
             }
         } else item {
-            if (m.tunnel.started && (m.tunnel.path != null || visible.any { it.xs }))
-                Hint("Смена профиля xsteer перезапустит VPN. Защита ненадолго прервётся")
-            Hint(if (visible.isEmpty()) "Узлы не найдены" else if (visible.any { it.xs }) "Замер xsteer — в профиле" else "Замер проверяет HTTPS через видимые узлы",
-                Modifier.padding(vertical = 8.dp))
+            if (m.tunnel.started && (m.tunnel.path != null || m.tunnel.awg != null || visible.any { it.packet }))
+                Hint("Смена профиля xsteer или AWG перезапустит VPN. Защита ненадолго прервётся")
+            Hint(when {
+                visible.isEmpty() -> "Узлы не найдены"
+                visible.any { it.awg } -> "Замер 204 недоступен для AWG. Статистика туннеля — на экране VPN"
+                visible.any { it.xs } -> "Замер xsteer — в профиле"
+                else -> "Замер проверяет HTTPS через видимые узлы"
+            }, Modifier.padding(vertical = 8.dp))
         }
         items(visible, key = { it.id }) { node ->
             val selected = node.id == c.selected
@@ -75,18 +80,22 @@ internal fun Nodes(m: MobileModel) {
             val latency = m.latency[node.id]
             ListRow(node.title, (if (selected) "Выбран · " else "") + "${node.protocol} · ${node.address}",
                 selected = selected, click = { m.update(c.copy(selected = node.id), switch = true) }) {
-                if (latency == null) IconButton(R.drawable.an_gauge, "Проверить узел", !m.testing) {
+                if (node.awg) {
+                    if (m.tunnel.active == node.id) Badge("Активен")
+                } else if (latency == null) IconButton(R.drawable.an_gauge, "Проверить узел", !m.testing) {
                     m.test(listOf(node))
                 } else Button(when (latency) {
                     -2L -> "…"
                     -1L -> "Сбой"
                     else -> "$latency мс"
                 }, tone = Tone.Ghost, enabled = !m.testing) { m.test(listOf(node)) }
-                IconButton(R.drawable.an_trash, "Удалить узел") { removing = node }
+                IconButton(R.drawable.an_trash, "Удалить узел", !node.encrypted ||
+                    m.available && !m.waiting && !m.saving && (!m.tunnel.started ||
+                        m.tunnel.active.isNotEmpty() && m.tunnel.active != node.id)) { removing = node }
             }
         }
     }
-    if (adding) ImportDialog({ adding = false }, m)
+    if (adding) ImportDialog({ adding = false }, m, importFile)
     removing?.let { node ->
         ConfirmDelete(node.title, { removing = null }) {
             m.update(c.withNodes(c.nodes - node))
@@ -103,7 +112,7 @@ internal fun Nodes(m: MobileModel) {
 }
 
 @Composable
-private fun ImportDialog(dismiss: () -> Unit, model: MobileModel) {
+private fun ImportDialog(dismiss: () -> Unit, model: MobileModel, importFile: () -> Unit) {
     var value by remember { mutableStateOf("") }
     var mode by remember { mutableStateOf("links") }
     var pin by remember { mutableStateOf("") }
@@ -112,6 +121,7 @@ private fun ImportDialog(dismiss: () -> Unit, model: MobileModel) {
     val input = value.trim()
     val xs = !byUrl && (mode == "xs" || input.startsWith("xs2://") || input.startsWith("xs://"))
     val legacy = input.startsWith("xs://")
+    val amnezia = mode == "links" && input.isAmnezia()
     val valid = when {
         xs -> (legacy || input.startsWith("xs2://2/")) && input.length <= 174856 &&
             '\n' !in input && '\r' !in input && (legacy || pin.toByteArray().size <= 128)
@@ -119,8 +129,11 @@ private fun ImportDialog(dismiss: () -> Unit, model: MobileModel) {
         else -> input.isNotEmpty()
     }
     Sheet("Импорт узлов", dismiss, "Добавить", enabled = valid, secure = true, save = {
-        if (xs) model.xs.add(input, if (legacy) "" else pin, alias)
-        else model.importLinks(input, if (byUrl) input else "")
+        when {
+            xs -> model.xs.add(input, if (legacy) "" else pin, alias)
+            amnezia -> model.importAmnezia(alias) { input.toByteArray() }
+            else -> model.importLinks(input, if (byUrl) input else "")
+        }
         dismiss()
     }) {
         SegmentedControl(mapOf("links" to "Ссылки", "xs" to "xsteer", "url" to "Подписка"), mode) {
@@ -128,18 +141,40 @@ private fun ImportDialog(dismiss: () -> Unit, model: MobileModel) {
             mode = it
             pin = ""
         }
-        Field(if (xs) "Приглашение xs2://2/ или xs://" else if (byUrl) "URL подписки"
-            else "По одной ссылке на строку", value,
-            lines = if (byUrl || xs) 1 else 6, mono = true, password = xs) { value = it }
+        Field(when {
+            xs -> "Приглашение xs2://2/ или xs://"
+            byUrl -> "URL подписки"
+            amnezia -> "Экспорт AmneziaVPN или конфигурация .conf"
+            else -> "Ссылки, vpn:// или текст .conf"
+        }, value, lines = if (byUrl || xs) 1 else 6, mono = true, password = xs || amnezia) { value = it }
         if (xs) {
             if (!legacy) Field("PIN, если выдан", pin, password = true,
                 error = pin.toByteArray().size > 128) { pin = it }
             Field("Название профиля", alias) { alias = it.take(48) }
             Hint("Одно приглашение. Профиль зашифруем на устройстве")
-        } else {
-            if (byUrl && input.startsWith("http://", true))
+        } else if (byUrl) {
+            if (input.startsWith("http://", true))
                 Label("HTTP передаёт ссылки без шифрования", ink = colors.dangerInk)
             Hint("Текст или Base64. Данные хранятся на устройстве")
+        } else {
+            if (amnezia) Field("Название профиля", alias) { alias = it.take(48) }
+            else Hint("По одной ссылке на строку или список в Base64")
+            Divider()
+            Heading("AmneziaVPN и WireGuard")
+            Hint("Вставьте один клиентский экспорт vpn:// или откройте .conf. Профили зашифруем на устройстве")
+            Row(horizontalArrangement = Arrangement.spacedBy(An.inline)) {
+                Button("Из буфера", Modifier.weight(1f), Tone.Secondary) {
+                    val clip = model.clipboardText()
+                    if (clip.isNullOrBlank()) {
+                        dismiss()
+                        model.notice("В буфере обмена нет текста")
+                    } else value = clip
+                }
+                Button("Из файла", Modifier.weight(1f), Tone.Secondary) {
+                    dismiss()
+                    importFile()
+                }
+            }
         }
     }
 }

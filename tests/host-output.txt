@@ -1,11 +1,8 @@
-Steer d628cfab · 464 files OK
+Steer c3677109 · 479 files OK
 -- Configuring done (0.2s)
 -- Generating done (0.0s)
 -- Build files have been written to: ../steerui-mobile/build/host
-[ 16%] Built target ngtcp2_android
-[ 16%] Building C object CMakeFiles/steerui.dir../steerui-mobile/tests/xs_fixture.c.o
-[ 17%] Building C object CMakeFiles/steerui.dir../steerui-mobile/tests/fixture.c.o
-[ 18%] Linking C shared library libsteerui.so
+[ 15%] Built target ngtcp2_android
 [100%] Built target steerui
 Certificate request self-signature ok
 subject=CN = peer.test
@@ -102,6 +99,7 @@ steer[info] xsteer: подключаюсь к хабу в режиме пото�
 steer[info] xsteer: подключаюсь к хабу в режиме потока
 steer[info] xsteer: подключаюсь к хабу в режиме потока
 Live TCP -> QUIC -> auto -> TCP / latest renewed profile / same TUN / outage state OK
+xsteer event log / last disconnect / eight drop counters including TUN OK
 xs_run_fd_ex / protect refusal / selection / network / XSU2 renewal / signed XSR2 revocation 3 OK
 WARNING: A restricted method in java.lang.System has been called
 WARNING: java.lang.System::loadLibrary has been called by org.splify2.steerui.Core in an unnamed module (file:../steerui-mobile/build/host/)
@@ -119,8 +117,8 @@ Separate profile keys / explicit export v1 + v2 / pending denial / IPv4-only cor
 Настройка отклонена. Проверьте приглашение, PIN и сертификат.
 Bootstrap POST / pending / same-key approval / Device / signed certificate OK
 Signed XSN5 / UTF-8 / node / country / auto / transport / probe API OK
-steer[info] tunnel: Android -> SteerUI Mobile
 steer[info] xsteer: подключаюсь к хабу в режиме потока
+steer[info] tunnel: Android -> SteerUI Mobile
 steer[info] tunnel: Android: потоков 2 из 2 запрошенных (рабочих; пакеты раздаёт читатель TUN)
 steer[info] tunnel: раздача пакетов ядром недоступна: устройство дал хост, очередь у него одна — раздаёт читатель
 steer[info] tunnel: запасных сессий к узлу: 0 (STEER_TUN_SPARES)
@@ -131,6 +129,7 @@ steer[info] xsteer: подключаюсь к хабу в режиме пото�
 steer[info] xsteer: подключаюсь к хабу в режиме потока
 steer[info] xsteer: подключаюсь к хабу в режиме потока
 Live TCP -> QUIC -> auto -> TCP / latest renewed profile / same TUN / outage state OK
+xsteer event log / last disconnect / eight drop counters including TUN OK
 xs_run_fd_ex / protect refusal / selection / network / XSU2 renewal / stop 0 OK
 WARNING: A restricted method in java.lang.System has been called
 WARNING: java.lang.System::loadLibrary has been called by org.splify2.steerui.Core in an unnamed module (file:../steerui-mobile/build/host/)
@@ -150,8 +149,36 @@ Bootstrap POST / pending / same-key approval / Device / signed certificate OK
 Signed XSN5 / UTF-8 / node / country / auto / transport / probe API OK
 steer[info] tunnel: Android -> SteerUI Mobile
 steer[info] xsteer: подключаюсь к хабу в режиме потока
-steer[info] xsteer: подключаюсь к хабу в режиме потока
 steer[info] tunnel: Android: потоков 2 из 2 запрошенных (рабочих; пакеты раздаёт читатель TUN)
 steer[info] tunnel: раздача пакетов ядром недоступна: устройство дал хост, очередь у него одна — раздаёт читатель
 steer[info] tunnel: запасных сессий к узлу: 0 (STEER_TUN_SPARES)
+steer[info] xsteer: подключаюсь к хабу в режиме потока
 Legacy xsteer path rebuild on same TUN OK
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::loadLibrary has been called by org.splify2.steerui.Core in an unnamed module (file:../steerui-mobile/build/host/)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+Amnezia vpn:// · AWG 2 / WireGuard / VLESS Reality JSON / SS / encrypted store / safe refusals OK
+steer[info] tunnel: Android -> SteerUI Mobile
+steer[info] tunnel: Android: потоков 2 из 2 запрошенных (рабочих; пакеты раздаёт читатель TUN)
+steer[info] tunnel: раздача пакетов ядром недоступна: устройство дал хост, очередь у него одна — раздаёт читатель
+steer[info] tunnel: запасных сессий к узлу: 0 (STEER_TUN_SPARES)
+awg · awg_run_fd encrypted pair / IPv4 + IPv6 / DNS NAT / lists / direct / block / AllowedIPs / rebind / protect failure OK
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::loadLibrary has been called by org.splify2.steerui.Core in an unnamed module (file:../steerui-mobile/build/host/)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+steer[info] tunnel: Android -> SteerUI Mobile
+steer[info] tunnel: Android: потоков 2 из 2 запрошенных (рабочих; пакеты раздаёт читатель TUN)
+steer[info] tunnel: раздача пакетов ядром недоступна: устройство дал хост, очередь у него одна — раздаёт читатель
+steer[info] tunnel: запасных сессий к узлу: 0 (STEER_TUN_SPARES)
+wireguard · awg_run_fd encrypted pair / IPv4 + IPv6 / DNS NAT / lists / direct / block / AllowedIPs / rebind / stop OK
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::loadLibrary has been called by org.splify2.steerui.Core in an unnamed module (file:../steerui-mobile/build/host/)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+steer[info] tunnel: Android -> SteerUI Mobile
+AWG refused protect before bind OK
