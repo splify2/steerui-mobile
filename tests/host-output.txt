@@ -1,0 +1,53 @@
+Steer be1f7662 · 440 files OK
+-- Configuring done (0.2s)
+-- Generating done (0.0s)
+-- Build files have been written to: ../steerui-mobile/build/host
+[ 17%] Built target ngtcp2_android
+[ 18%] Building C object CMakeFiles/steerui.dir/policy.c.o
+[ 18%] Building C object CMakeFiles/steerui.dir/probe.c.o
+[ 18%] Building C object CMakeFiles/steerui.dir/bridge.c.o
+[ 18%] Building C object CMakeFiles/steerui.dir/router.c.o
+[ 19%] Building C object CMakeFiles/steerui.dir../steerui-mobile/tests/fixture.c.o
+[ 20%] Linking C shared library libsteerui.so
+[100%] Built target steerui
+Certificate request self-signature ok
+subject=CN = peer.test
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::loadLibrary has been called by org.splify2.steerui.Core in an unnamed module (file:../steerui-mobile/build/host/)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+vless Москва🚀 OK
+hy2 h.example:443 OK
+trojan  OK
+shadowsocks  OK
+vmess n OK
+socks  OK
+JNI UTF-8 / Base64 / malformed input OK
+CIDR / DNS rules / 204 validation OK
+SOCKS5 CONNECT / TLS 1.3 / HTTPS 204 accepted, 302 rejected OK
+steer[info] tunnel: Android -> SteerUI Mobile
+steer[info] tunnel: Android: потоков 2 из 2 запрошенных (рабочих; пакеты раздаёт читатель TUN)
+steer[info] tunnel: раздача пакетов ядром недоступна: устройство дал хост, очередь у него одна — раздаёт читатель
+steer[info] tunnel: запасных сессий к узлу: 0 (STEER_TUN_SPARES)
+SOCKS5 DNS / A record -> direct UDP / protect callbacks / counters OK
+TCP SYN-ACK / SACK / reordered payload / SOCKS5 CONNECT round trip OK
+stack_run_fd / IPv4 TCP RST / IPv6 UDP ICMP / change OK
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::loadLibrary has been called by org.splify2.steerui.Core in an unnamed module (file:../steerui-mobile/build/host/)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+vless Москва🚀 OK
+hy2 h.example:443 OK
+trojan  OK
+shadowsocks  OK
+vmess n OK
+socks  OK
+JNI UTF-8 / Base64 / malformed input OK
+CIDR / DNS rules / 204 validation OK
+steer[info] tunnel: Android -> SteerUI Mobile
+steer[info] tunnel: Android: потоков 2 из 2 запрошенных (рабочих; пакеты раздаёт читатель TUN)
+steer[info] tunnel: раздача пакетов ядром недоступна: устройство дал хост, очередь у него одна — раздаёт читатель
+steer[info] tunnel: запасных сессий к узлу: 0 (STEER_TUN_SPARES)
+Hysteria2 DC_INLOOP lazy startup / blocked TCP+UDP / restart required OK

@@ -1,0 +1,141 @@
+#include "mobile.h"
+#include "platform.h"
+#include "quic.h"
+#include "probe.h"
+#include <jni.h>
+#include <pthread.h>
+#include <arpa/inet.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define JNI(name) Java_org_splify2_steerui_Core_##name
+
+static JavaVM *vm;
+static jobject vpn;
+static jmethodID protect;
+static atomic_int running;
+static pthread_mutex_t hy2_probe_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int mobile_protect(void *ctx, int fd) {
+    JNIEnv *env;
+    int attach = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK;
+    if (attach && (*vm)->AttachCurrentThread(vm, (void *)&env, NULL) != JNI_OK) return -1;
+    int ok = (*env)->CallBooleanMethod(env, vpn, protect, fd);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok = 0; }
+    if (attach) (*vm)->DetachCurrentThread(vm);
+    return ok ? 0 : -1;
+}
+
+// Native parsers use standard UTF-8. Avoid JNI modified UTF-8 for node
+// labels and credentials, particularly emoji in subscription fragments.
+static char *utf8(JNIEnv *env, jbyteArray input) {
+    if (!input) return NULL;
+    jsize n = (*env)->GetArrayLength(env, input);
+    if (!n || n > 4*1024*1024) return NULL;
+    char *s = malloc(n+1);
+    if (!s) return NULL;
+    (*env)->GetByteArrayRegion(env, input, 0, n, (jbyte *)s);
+    s[n] = 0;
+    if (memchr(s, 0, n)) { free(s); return NULL; }
+    return s;
+}
+static jbyteArray bytes(JNIEnv *env, const char *s) {
+    jsize n = strlen(s);
+    jbyteArray a = (*env)->NewByteArray(env, n);
+    if (a) (*env)->SetByteArrayRegion(env, a, 0, n, (const jbyte *)s);
+    return a;
+}
+static struct endpoint *endpoint(JNIEnv *env, jbyteArray link) {
+    char *url = utf8(env, link);
+    if (!url) return NULL;
+    struct endpoint *node = parse_endpoint(url);
+    free(url);
+    return node;
+}
+
+JNIEXPORT void JNICALL JNI(init)(JNIEnv *env, jclass cls, jbyteArray path) {
+    plat_select("android");
+    steer_set_state_dir(utf8(env, path)); // process lifetime
+}
+
+JNIEXPORT jbyteArray JNICALL JNI(subscription)(JNIEnv *env, jclass cls, jbyteArray input) {
+    char *raw = utf8(env, input);
+    if (!raw) return NULL;
+    size_t n = strlen(raw);
+    char *dec = calloc(n+1, 1);
+    jbyteArray result = dec ? bytes(env, vless_sub_text(raw, n, dec, n+1)) : NULL;
+    free(dec);
+    free(raw);
+    return result;
+}
+JNIEXPORT jobjectArray JNICALL JNI(inspect)(JNIEnv *env, jclass cls, jbyteArray link) {
+    struct endpoint *e = endpoint(env, link);
+    if (!e) return NULL;
+    char port[12];
+    snprintf(port, sizeof port, "%u", e->port);
+    const char *fields[] = {e->scheme, e->name, e->host, port};
+    jobjectArray result = (*env)->NewObjectArray(env, 4, (*env)->FindClass(env, "[B"), NULL);
+    for (int i = 0; result && i < 4; ++i) {
+        jbyteArray b = bytes(env, fields[i]);
+        if (!b) break;
+        (*env)->SetObjectArrayElement(env, result, i, b);
+        (*env)->DeleteLocalRef(env, b);
+    }
+    release_endpoint(e);
+    return result;
+}
+
+JNIEXPORT jlong JNICALL JNI(probe)(JNIEnv *env, jclass cls, jbyteArray link, jbyteArray address) {
+    struct flow_key key = {.proto=6, .sport=41730, .dport=443};
+    if (!address || (*env)->GetArrayLength(env, address) != 4) return -1;
+    (*env)->GetByteArrayRegion(env, address, 0, 4, (jbyte *)&key.dst);
+    key.src = htonl(0x0a590002);
+    struct endpoint *e = endpoint(env, link);
+    if (!e) return -1;
+    int hy = e->dial.ops == &hy2_dialer;
+    if (hy) {
+        pthread_mutex_lock(&hy2_probe_lock);
+        hy2c_init(&e->hy);
+    }
+    long t = steer_https_probe(&e->dial, &key, "connectivitycheck.gstatic.com", "/generate_204", 8000);
+    if (hy) pthread_mutex_unlock(&hy2_probe_lock);
+    release_endpoint(e);
+    return t;
+}
+
+static void ready(void *arg, const char *device) { atomic_store(&running, 1); }
+
+JNIEXPORT jint JNICALL JNI(run)(JNIEnv *env, jclass cls, jobject owner, jint fd,
+                                 jbyteArray link, jbyteArray policy, jbyteArray dns) {
+    char *rules = utf8(env, policy), *resolver = utf8(env, dns);
+    int ok = rules && resolver && !policy_init(rules, resolver);
+    free(rules);
+    free(resolver);
+    if (!ok) return 2;
+    struct endpoint *e = endpoint(env, link);
+    if (!e) return 3;
+    (*env)->GetJavaVM(env, &vm);
+    vpn = (*env)->NewGlobalRef(env, owner);
+    protect = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, owner), "protect", "(I)Z");
+    if (!vpn || !protect) return 4;
+    transport_set_socket_prepare(mobile_protect, NULL);
+    qc_set_socket_prepare(mobile_protect, NULL);
+    setenv("STEER_TUN_THREADS", "2", 1);
+    setenv("STEER_TUN_CONNECTORS", "12", 1);
+    setenv("STEER_TUN_MEM_MB", "64", 1);
+    return router_start(e, fd, ready);
+}
+
+JNIEXPORT jboolean JNICALL JNI(change)(JNIEnv *env, jclass cls, jbyteArray link) {
+    if (!atomic_load(&running)) return JNI_FALSE;
+    struct endpoint *e = endpoint(env, link);
+    if (!e || router_switch(e)) { release_endpoint(e); return JNI_FALSE; }
+    return JNI_TRUE;
+}
+
+JNIEXPORT jlongArray JNICALL JNI(stats)(JNIEnv *env, jclass cls) {
+    jlong values[] = {atomic_load(&running), atomic_load(&uploaded), atomic_load(&downloaded), atomic_load(&blocked)};
+    jlongArray a = (*env)->NewLongArray(env, 4);
+    if (a) (*env)->SetLongArrayRegion(env, a, 0, 4, values);
+    return a;
+}
