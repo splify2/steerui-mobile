@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/splify2/steer.git",
-  "branch": "release/2.5.1",
-  "versionFile": "2.5.0",
+  "branch": "release/2.6.0",
+  "versionFile": "2.5.1",
   "paths": [
     "Android.bp",
     "LICENSE",
@@ -10,8 +10,10 @@
     "build/ngtcp2",
     "build/wolfssl"
   ],
-  "revision": "be1f766295dd3421f6831e2d11094bf59bd730d1",
-  "tree": "5cbb71a837e09a092de2ef67c4a41064aa9233e9",
+  "revision": "957f38d35ec6b426be5bfd23c200f9aaaee5f142",
+  "tree": "fc0aa47f31c60041a47c3e4edc5892d110df18ef",
   "integrationMode": "unmodified",
-  "subsetSha256": "c05118122d5e030cbd951e19e663060bd9e3c13d660d1f6c9e6133390ccb741b"
+  "subsetSha256": "0539971c3c3361db29cefc9a9a917d8bfbd548ee1b7333c63fe68619cb679d76",
+  "note": "кандидат 2.6.0, тег будет позже",
+  "net1": "1.12.0"
 }

@@ -6,6 +6,11 @@ endif()
 set(CMAKE_C_STANDARD 11)
 get_filename_component(STEER "${CMAKE_CURRENT_LIST_DIR}/../../../../steer" ABSOLUTE)
 # Soong's inventory supplies the core and its include directories.
+file(STRINGS "${STEER}/Android.bp" BP_VERSION REGEX "-DSTEER_VERSION=")
+string(REGEX MATCH "[0-9]+[.][0-9]+[.][0-9]+" MOBILE_STEER_VERSION "${BP_VERSION}")
+if(NOT MOBILE_STEER_VERSION)
+    message(FATAL_ERROR "Missing STEER_VERSION in Android.bp")
+endif()
 set(SOURCES)
 set(INCLUDES "${CMAKE_CURRENT_LIST_DIR}" "${STEER}/src/proto/proxy" "${STEER}/src/proto/quic")
 file(STRINGS "${STEER}/Android.bp" BP_LINES REGEX "^[ ]*\"src/.*[.]c\"")
@@ -22,7 +27,6 @@ list(REMOVE_DUPLICATES INCLUDES)
 foreach(F pxwire pxsub pxdial pxtrojan pxss pxsocks pxhttp pxvmess)
     list(APPEND SOURCES "${STEER}/src/proto/proxy/${F}.c")
 endforeach()
-list(APPEND SOURCES "${STEER}/src/proto/quic/quic.c" "${STEER}/src/proto/quic/qcssl.c")
 
 list(APPEND INCLUDES "${STEER}/src/proto/hysteria2")
 foreach(F hy2wire hy2sub hy2dial hy2conn)
@@ -66,7 +70,7 @@ add_library(ngtcp2_android STATIC ${NG_FILES} "${ngtcp2_SOURCE_DIR}/crypto/share
 set(NG_INCLUDES "${STEER}/build/ngtcp2" "${STEER}/build/ngtcp2/include" "${ngtcp2_SOURCE_DIR}/lib"
     "${ngtcp2_SOURCE_DIR}/lib/includes" "${ngtcp2_SOURCE_DIR}/crypto" "${ngtcp2_SOURCE_DIR}/crypto/includes")
 target_include_directories(ngtcp2_android PRIVATE ${NG_INCLUDES} "${STEER}/build/wolfssl" "${wolfssl_SOURCE_DIR}")
-target_compile_definitions(ngtcp2_android PRIVATE HAVE_CONFIG_H NGTCP2_STATICLIB WOLFSSL_USER_SETTINGS)
+target_compile_definitions(ngtcp2_android PRIVATE HAVE_CONFIG_H NGTCP2_STATICLIB WOLFSSL_USER_SETTINGS HAVE_ARGON2)
 target_compile_options(ngtcp2_android PRIVATE -O2 -ffunction-sections -fdata-sections -fvisibility=hidden)
 
 file(STRINGS "${STEER}/build/wolfssl/Android.bp" WOLF_LINES REGEX "^[ ]*\".*[.]c\"")
@@ -74,10 +78,20 @@ foreach(LINE IN LISTS WOLF_LINES)
     string(REGEX MATCH "[^\"]+[.]c" SOURCE "${LINE}")
     list(APPEND WOLF_FILES "${wolfssl_SOURCE_DIR}/${SOURCE}")
 endforeach()
-add_library(steerui SHARED bridge.c router.c policy.c endpoint.c probe.c ${SOURCES} ${WOLF_FILES})
+# xsinvite looks up argon2id_hash_raw dynamically. Use the same frozen
+# wolfCrypt on both ABIs and on the host, including machines without libargon2.
+list(APPEND WOLF_FILES "${wolfssl_SOURCE_DIR}/wolfcrypt/src/argon2.c"
+    "${wolfssl_SOURCE_DIR}/wolfcrypt/src/blake2b.c")
+set(XS "${STEER}/src/proto/xsteer")
+set_source_files_properties("${XS}/xsinvite.c" PROPERTIES
+    COMPILE_DEFINITIONS "dlopen=pin_open;dlsym=pin_symbol;dlclose=pin_close")
+# Only the two file-based provisioning entry points need a RAM output stream.
+set_source_files_properties("${XS}/xsbootstrap.c" "${XS}/xsservice.c" PROPERTIES
+    COMPILE_OPTIONS "-include;${CMAKE_CURRENT_LIST_DIR}/xs_io.h")
+add_library(steerui SHARED pin.c xs_profile.c xs_router.c xs_run.c bridge.c router.c policy.c endpoint.c probe.c ${SOURCES} ${WOLF_FILES})
 target_include_directories(steerui PRIVATE ${INCLUDES} "${STEER}/build/wolfssl" "${wolfssl_SOURCE_DIR}" ${NG_INCLUDES})
-target_compile_definitions(steerui PRIVATE HAVE_CONFIG_H NGTCP2_STATICLIB WOLFSSL_USER_SETTINGS
-    STEER_DEFAULT_PLATFORM=android STEER_VERSION="2.5.1")
+target_compile_definitions(steerui PRIVATE HAVE_CONFIG_H NGTCP2_STATICLIB WOLFSSL_USER_SETTINGS HAVE_ARGON2
+    STEER_DEFAULT_PLATFORM=android STEER_XS_QUIC STEER_VERSION="${MOBILE_STEER_VERSION}")
 target_compile_options(steerui PRIVATE -O2 -ffunction-sections -fdata-sections -fvisibility=hidden)
 target_link_options(steerui PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,--no-undefined)
 target_link_libraries(steerui PRIVATE ngtcp2_android Threads::Threads dl m)
@@ -102,5 +116,10 @@ if(STEER_HOST_TESTS AND NOT ANDROID)
     target_sources(steerui PRIVATE "${STEER}/../tests/fixture.c" "${STEER}/../tests/tls_peer.c")
     target_link_options(steerui PRIVATE -Wl,--wrap=setsockopt -Wl,--wrap=tls_cert_roots)
     target_link_options(steerui PRIVATE -Wl,--wrap=tr_dial -Wl,--wrap=tr_dial_udp -Wl,--wrap=send -Wl,--wrap=recv)
+    target_sources(steerui PRIVATE "${STEER}/../tests/xs_fixture.c")
+    foreach(callback http_get_prepared socket connect xs_tcp_profile xs_session_start xs_session_stop
+                     xs_session_send xs_session_recv xp_dial xp_probe)
+        target_link_options(steerui PRIVATE "-Wl,--wrap=${callback}")
+    endforeach()
     target_compile_options(steerui PRIVATE -UNDEBUG)
 endif()

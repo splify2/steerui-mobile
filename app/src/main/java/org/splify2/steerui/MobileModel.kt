@@ -28,7 +28,8 @@ import java.net.InetAddress
 
 internal data class Tunnel(
     val started: Boolean = false, val ready: Boolean = false, val active: String = "",
-    val policy: String = "", val up: Long = 0, val down: Long = 0, val blocked: Long = 0
+    val policy: String = "", val up: Long = 0, val down: Long = 0, val blocked: Long = 0,
+    val path: XPath? = null
 )
 internal data class Installed(val id: String, val label: String)
 
@@ -53,7 +54,13 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
     private var reconnecting = false
     val latency = mutableStateMapOf<String, Long>()
     val notices = Channel<String>(Channel.UNLIMITED)
-    val pending get() = tunnel.ready && (config.selected != tunnel.active || config.fingerprint != tunnel.policy)
+    val xs = XModel(app, this, viewModelScope)
+    val canConnect get() = config.node?.let { node ->
+        !node.xs || xs.profiles[node.id]?.let { it.usable && it.supports(node) } == true
+    } == true
+    val pending get() = tunnel.started && tunnel.active.isNotEmpty() &&
+        (config.selected != tunnel.active || config.fingerprint != tunnel.policy ||
+            tunnel.path?.let { it.transport != config.node?.xsTransport || it.choice != config.node?.xsChoice } == true)
     private var service: Messenger? = null
     private var bound = false
     private var polling: Job? = null
@@ -65,8 +72,12 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
         when (msg.what) {
             STATUS -> {
                 val s = data.getLongArray("stats") ?: return@Handler true
+                val previous = tunnel
                 tunnel = Tunnel(data.getBoolean("started"), s[0] == 1L, data.getString("active").orEmpty(),
-                    data.getString("policy").orEmpty(), s[1], s[2], s[3])
+                    data.getString("policy").orEmpty(), s[1], s[2], s[3], XPath.from(data))
+                if (tunnel.path != null && (previous.active != tunnel.active ||
+                    previous.path?.generation != tunnel.path?.generation))
+                    config.nodes.find { it.id == tunnel.active }?.let(xs::load)
                 if (tunnel.started) {
                     starting?.cancel()
                     waiting = false
@@ -80,6 +91,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
             }
             FAILURE -> {
                 val text = data.getString("error").orEmpty()
+                data.getString("revoked")?.let(xs::revoked)
                 notice(text)
                 logs = logs.takeLast(199) + text
                 waiting = false
@@ -96,6 +108,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
         override fun onServiceDisconnected(name: ComponentName) {
             service = null
             available = false
+            config.nodes.find { it.id == tunnel.active }?.let(xs::load)
             tunnel = Tunnel()
             waiting = false
         }
@@ -115,17 +128,32 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                 return@launch
             }
             config = result.getOrThrow()
+            config.nodes.filter { it.xs }.forEach(xs::load)
             catalog = withContext(Dispatchers.IO) { readCatalog(app) }
             loaded = true
             var saved = config
             for ((value, switch, done) in writes) {
                 val ok = withContext(Dispatchers.IO) { runCatching { value.save(app) }.isSuccess }
                 if (ok) {
+                    val removed = saved.nodes.filter { old -> old.xs && value.nodes.none { it.id == old.id } }
+                    for (node in removed) {
+                        xs.profiles.remove(node.id)
+                        withContext(Dispatchers.IO) { runCatching { node.erase(app) } }
+                    }
                     saved = value
-                    if (switch && tunnel.ready) request(SWITCH)
+                    if (switch && tunnel.started && value.node?.let {
+                        if (it.xs) it.id == tunnel.active && it.xsTransport == tunnel.path?.transport && canConnect
+                        else tunnel.ready && tunnel.path == null
+                    } == true) request(SWITCH)
                 } else {
                     notice("Ошибка записи настроек")
-                    if (config === value) config = saved
+                    if (config === value) {
+                        config = saved
+                        for (node in value.nodes.filter { n -> n.xs && saved.nodes.none { it.id == n.id } }) {
+                            xs.profiles.remove(node.id)
+                            withContext(Dispatchers.IO) { runCatching { node.erase(app) } }
+                        }
+                    }
                 }
                 if (config === value || (!ok && config === saved)) saving = false
                 done?.complete(ok)
@@ -137,6 +165,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
 
     fun attach() {
         if (bound) return
+        config.nodes.filter { it.xs }.forEach(xs::load)
         bound = app.bindService(Intent(app, TunnelService::class.java).setAction(CONTROL),
             connection, Context.BIND_AUTO_CREATE)
         polling = viewModelScope.launch {
@@ -178,7 +207,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
     }
 
     fun reconnect() {
-        if (!pending || saving || waiting || refreshing != null || config.node == null) return
+        if (!pending || saving || waiting || refreshing != null || !canConnect) return
         reconnecting = true
         request(STOP)
     }
@@ -188,7 +217,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
     }
 
     fun start() {
-        if (saving || waiting || refreshing != null || tunnel.started || config.node == null) return
+        if (saving || waiting || refreshing != null || tunnel.started || !canConnect) return
         waiting = true
         preparation = viewModelScope.launch {
             var launching = false
@@ -244,7 +273,9 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
             notice("Android отклонил запуск VPN")
         }
     }
-    fun stop() { request(STOP) }
+    fun stop() { reconnecting = false; request(STOP) }
+    fun rebuild() { request(REBUILD) }
+    fun refreshProfile() { request(REFRESH) }
 
     fun update(next: Settings, switch: Boolean = false) {
         if (!loaded || config == next) return

@@ -26,7 +26,7 @@ internal fun Nodes(m: MobileModel) {
                 Button(if (m.importing) "Импорт…" else "Импорт", Modifier.weight(1f),
                     icon = R.drawable.an_plus, enabled = !m.importing) { adding = true }
                 Button(if (m.testing) "Замер…" else "Замер 204", Modifier.weight(1f), Tone.Secondary,
-                    R.drawable.an_gauge, enabled = !m.testing && visible.isNotEmpty()) { m.test(visible) }
+                    R.drawable.an_gauge, enabled = !m.testing && visible.any { !it.xs }) { m.test(visible.filterNot { it.xs }) }
             }
         }
         if (c.nodes.isNotEmpty()) item {
@@ -44,14 +44,31 @@ internal fun Nodes(m: MobileModel) {
             Card {
                 Heading("Добавьте первый узел")
                 Hint("Вставьте ссылки или укажите URL подписки")
-                Hint("VLESS · Hysteria2 · Trojan · Shadowsocks · VMess · SOCKS5")
+                Hint("xsteer 1 и 2 · VLESS · Hysteria2 · Trojan · Shadowsocks · VMess · SOCKS5")
             }
         } else item {
-            Hint(if (visible.isEmpty()) "Узлы не найдены" else "Замер проверяет HTTPS через видимые узлы",
+            Hint(if (visible.isEmpty()) "Узлы не найдены" else if (visible.any { it.xs }) "Замер xsteer — в профиле" else "Замер проверяет HTTPS через видимые узлы",
                 Modifier.padding(vertical = 8.dp))
         }
         items(visible, key = { it.id }) { node ->
             val selected = node.id == c.selected
+            if (node.xs) {
+                val status = m.xs.profiles[node.id].status(node)
+                ListRow(node.title, (if (selected) "Выбран · " else "") + status, selected = selected,
+                    click = {
+                        if (m.xs.profiles[node.id]?.usable == true)
+                            m.update(c.copy(selected = node.id), switch = true)
+                        m.xs.open(node)
+                    }) {
+                    IconButton(R.drawable.an_right, "Открыть профиль") { m.xs.open(node) }
+                    IconButton(R.drawable.an_trash, "Удалить профиль",
+                        m.available && !m.waiting && !m.saving && m.xs.checking != node.id &&
+                            (!m.tunnel.started || m.tunnel.active.isNotEmpty() && m.tunnel.active != node.id)) {
+                        removing = node
+                    }
+                }
+                return@items
+            }
             val latency = m.latency[node.id]
             ListRow(node.title, (if (selected) "Выбран · " else "") + "${node.protocol} · ${node.address}",
                 selected = selected, click = { m.update(c.copy(selected = node.id), switch = true) }) {
@@ -86,18 +103,40 @@ internal fun Nodes(m: MobileModel) {
 private fun ImportDialog(dismiss: () -> Unit, model: MobileModel) {
     var value by remember { mutableStateOf("") }
     var mode by remember { mutableStateOf("links") }
+    var pin by remember { mutableStateOf("") }
+    var alias by remember { mutableStateOf("") }
     val byUrl = mode == "url"
     val input = value.trim()
-    Sheet("Импорт узлов", dismiss, "Добавить", enabled = input.isNotEmpty() && (!byUrl || validUrl(input)),
-        save = {
-            model.importLinks(input, if (byUrl) input else "")
-            dismiss()
-        }) {
-        SegmentedControl(mapOf("links" to "Ссылки", "url" to "Подписка"), mode) { mode = it }
-        Field(if (byUrl) "URL подписки" else "По одной ссылке на строку", value,
-            lines = if (byUrl) 1 else 6, mono = true) { value = it }
-        if (byUrl && input.startsWith("http://", true))
-            Label("HTTP передаёт ссылки без шифрования", ink = colors.dangerInk)
-        Hint("Текст или Base64. Данные хранятся на устройстве")
+    val xs = !byUrl && (mode == "xs" || input.startsWith("xs2://") || input.startsWith("xs://"))
+    val legacy = input.startsWith("xs://")
+    val valid = when {
+        xs -> (legacy || input.startsWith("xs2://2/")) && input.length <= 174856 &&
+            '\n' !in input && '\r' !in input && (legacy || pin.toByteArray().size <= 128)
+        byUrl -> validUrl(input)
+        else -> input.isNotEmpty()
+    }
+    Sheet("Импорт узлов", dismiss, "Добавить", enabled = valid, secure = true, save = {
+        if (xs) model.xs.add(input, if (legacy) "" else pin, alias)
+        else model.importLinks(input, if (byUrl) input else "")
+        dismiss()
+    }) {
+        SegmentedControl(mapOf("links" to "Ссылки", "xs" to "xsteer", "url" to "Подписка"), mode) {
+            if (byUrl || it == "url") value = ""
+            mode = it
+            pin = ""
+        }
+        Field(if (xs) "Приглашение xs2://2/ или xs://" else if (byUrl) "URL подписки"
+            else "По одной ссылке на строку", value,
+            lines = if (byUrl || xs) 1 else 6, mono = true, password = xs) { value = it }
+        if (xs) {
+            if (!legacy) Field("PIN, если выдан", pin, password = true,
+                error = pin.toByteArray().size > 128) { pin = it }
+            Field("Название профиля", alias) { alias = it.take(48) }
+            Hint("Одно приглашение. Профиль зашифруем на устройстве")
+        } else {
+            if (byUrl && input.startsWith("http://", true))
+                Label("HTTP передаёт ссылки без шифрования", ink = colors.dangerInk)
+            Hint("Текст или Base64. Данные хранятся на устройстве")
+        }
     }
 }

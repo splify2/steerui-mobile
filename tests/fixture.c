@@ -266,3 +266,12 @@ JNIEXPORT void JNICALL Java_Lists_order(JNIEnv *env, jclass cls, jbyteArray inpu
     char empty[]="proxy\nblock list any\n";
     assert(policy_init(empty, "1.1.1.1"));
 }
+
+// Reuse the same protected mock direct endpoint with the xsteer packet router.
+JNIEXPORT jint JNICALL Java_XSteer_directSocket(JNIEnv *env,jclass cls) {
+    assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,direct));
+    return direct[0];
+}
+void xs_direct_exchange(void) {
+    exchange(direct[1],(uint8_t *)"ping",4,(uint8_t *)"pong",4);
+}

@@ -11,7 +11,7 @@
 atomic_llong uploaded, downloaded, blocked;
 static pthread_mutex_t nodes = PTHREAD_MUTEX_INITIALIZER;
 static struct endpoint *current;
-static int inloop;
+static int inloop, direct_only;
 static _Thread_local int direct_ep = -1;
 
 // QUIC callbacks pass the address of hy straight back to stack_sess_*.
@@ -56,6 +56,7 @@ static int open_flow(const void *ctx, void *p, const struct flow_key *key, int u
     struct session *s = p;
     s->key = *key;
     s->udp = udp;
+    if (direct_only) return 0; // the packet router already classified this flow
     switch (lookup(key)) {
     case DIRECT: return 0;
     case PROXY: break;
@@ -286,14 +287,15 @@ static struct dialer_ops ops = {
 
 int router_start(struct endpoint *node, int fd, stack_ready_fn ready) {
     current = node;
-    if (node->dial.ops == &hy2_dialer) {
+    direct_only = !node;
+    if (node && node->dial.ops == &hy2_dialer) {
         inloop = 1;
         ops.caps = DC_INLOOP;
         if (hy2c_init(&node->hy)) return -1;
     }
     static const struct dialer router = {.ops=&ops, .silence_s=30};
     static const struct tun_out out = {.name="SteerUI", .device="Android"};
-    stack_set_flow_filter(filter, NULL);
+    stack_set_flow_filter(direct_only ? NULL : filter, NULL);
     return stack_run_fd(&out, &router, fd, ready, NULL);
 }
 

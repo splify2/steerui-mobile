@@ -16,7 +16,9 @@ openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /
 printf '%s\n' 'subjectAltName=DNS:peer.test' 'extendedKeyUsage=serverAuth' > "$out/extensions"
 openssl x509 -req -days 1 -in "$out/peer.csr" -CA "$TEST_ROOT" -CAkey "$out/root.key" \
     -set_serial 2 -extfile "$out/extensions" -out "$TEST_LEAF"
-javac --release 17 -encoding UTF-8 -d "$out" app/src/main/java/org/splify2/steerui/{Core,ListParser}.java tests/{Smoke,Lists}.java
+javac --release 17 -encoding UTF-8 -d "$out" app/src/main/java/org/splify2/steerui/{Core,ListParser,ProfileStore}.java tests/{Smoke,Lists,XSteer}.java
 timeout 15s java -ea -Xcheck:jni -Djava.library.path="$out" -cp "$out" Lists "$out"
 timeout 15s java -ea -Xcheck:jni -Djava.library.path="$out" -cp "$out" Smoke "$out"
 timeout 15s java -ea -Xcheck:jni -Djava.library.path="$out" -cp "$out" Smoke "$out" hy2
+timeout 30s java -ea -Xcheck:jni -Djava.library.path="$out" -cp "$out" XSteer "$out"
+timeout 30s java -ea -Xcheck:jni -Djava.library.path="$out" -cp "$out" XSteer "$out" stop

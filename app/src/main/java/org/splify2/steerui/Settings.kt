@@ -21,13 +21,16 @@ internal fun String.digest() = MessageDigest.getInstance("SHA-256")
 
 internal data class Node(
     val link: String, val protocol: String, val name: String, val host: String,
-    val port: String, val source: String
+    val port: String, val source: String,
+    val xsTransport: String = "auto", val xsChoice: String = ""
 ) {
     val id = link.digest()
-    val address get() = if (':' in host) "[$host]:$port" else "$host:$port"
+    val xs get() = link.startsWith("xs-profile:")
+    val address get() = if (xs) xsChoice.ifEmpty { "Авто" } else if (':' in host) "[$host]:$port" else "$host:$port"
     val title get() = name.ifBlank { address }
     fun json() = JSONObject().put("link", link).put("protocol", protocol).put("name", name)
         .put("host", host).put("port", port).put("source", source)
+        .apply { if (xs) put("xsTransport", xsTransport).put("xsChoice", xsChoice) }
 }
 
 internal data class Rule(val kind: String, val pattern: String, val action: String) {
@@ -134,7 +137,8 @@ internal data class Settings(
             return Settings(
                 list("nodes") { n ->
                     Node(n.getString("link"), n.getString("protocol"), n.getString("name"),
-                        n.getString("host"), n.getString("port"), n.getString("source"))
+                        n.getString("host"), n.getString("port"), n.getString("source"),
+                        n.optString("xsTransport", "auto"), n.optString("xsChoice", ""))
                 },
                 json.getString("selected"), strings("urls"),
                 list("rules") { Rule(it.getString("kind"), it.getString("pattern"), it.getString("action")) },
@@ -182,6 +186,7 @@ internal fun importNodes(text: String, url: String): List<Node> {
     for (line in raw.lineSequence()) {
         val link = line.trim()
         if (link.isEmpty() || link.length > 65536) continue
+        if (link.startsWith("xs://", true) || link.startsWith("xs2://", true)) continue
         val data = Core.inspect(link.toByteArray()) ?: continue
         val (scheme, name, host, port) = data.map { it.decodeToString().filterNot(Char::isISOControl) }
         val node = Node(link, scheme, name, host, port, source)

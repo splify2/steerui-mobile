@@ -11,12 +11,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define JNI(name) Java_org_splify2_steerui_Core_##name
+#include "jni_mobile.h"
 
 static JavaVM *vm;
 static jobject vpn;
 static jmethodID protect;
-static atomic_int running;
+atomic_int running;
 static pthread_mutex_t hy2_probe_lock = PTHREAD_MUTEX_INITIALIZER;
 
 int mobile_protect(void *ctx, int fd) {
@@ -31,7 +31,7 @@ int mobile_protect(void *ctx, int fd) {
 
 // Native parsers use standard UTF-8. Avoid JNI modified UTF-8 for node
 // labels and credentials, particularly emoji in subscription fragments.
-static char *utf8(JNIEnv *env, jbyteArray input) {
+char *utf8(JNIEnv *env, jbyteArray input) {
     if (!input) return NULL;
     jsize n = (*env)->GetArrayLength(env, input);
     if (!n || n > 4*1024*1024) return NULL;
@@ -42,7 +42,7 @@ static char *utf8(JNIEnv *env, jbyteArray input) {
     if (memchr(s, 0, n)) { free(s); return NULL; }
     return s;
 }
-static jbyteArray bytes(JNIEnv *env, const char *s) {
+jbyteArray bytes(JNIEnv *env, const char *s) {
     jsize n = strlen(s);
     jbyteArray a = (*env)->NewByteArray(env, n);
     if (a) (*env)->SetByteArrayRegion(env, a, 0, n, (const jbyte *)s);
@@ -108,15 +108,12 @@ JNIEXPORT jlong JNICALL JNI(probe)(JNIEnv *env, jclass cls, jbyteArray link, jby
 
 static void ready(void *arg, const char *device) { atomic_store(&running, 1); }
 
-JNIEXPORT jint JNICALL JNI(run)(JNIEnv *env, jclass cls, jobject owner, jint fd,
-                                 jbyteArray link, jbyteArray policy, jbyteArray dns) {
+int prepare_vpn(JNIEnv *env, jobject owner, jbyteArray policy, jbyteArray dns) {
     char *rules = utf8(env, policy), *resolver = utf8(env, dns);
     int ok = rules && resolver && !policy_init(rules, resolver);
     free(rules);
     free(resolver);
     if (!ok) return 2;
-    struct endpoint *e = endpoint(env, link);
-    if (!e) return 3;
     (*env)->GetJavaVM(env, &vm);
     vpn = (*env)->NewGlobalRef(env, owner);
     protect = (*env)->GetMethodID(env, (*env)->GetObjectClass(env, owner), "protect", "(I)Z");
@@ -126,6 +123,15 @@ JNIEXPORT jint JNICALL JNI(run)(JNIEnv *env, jclass cls, jobject owner, jint fd,
     setenv("STEER_TUN_THREADS", "2", 1);
     setenv("STEER_TUN_CONNECTORS", "12", 1);
     setenv("STEER_TUN_MEM_MB", "64", 1);
+    return 0;
+}
+
+JNIEXPORT jint JNICALL JNI(run)(JNIEnv *env, jclass cls, jobject owner, jint fd,
+                                 jbyteArray link, jbyteArray policy, jbyteArray dns) {
+    int rc = prepare_vpn(env, owner, policy, dns);
+    if (rc) return rc;
+    struct endpoint *e = endpoint(env, link);
+    if (!e) return 3;
     return router_start(e, fd, ready);
 }
 

@@ -82,7 +82,7 @@ private fun Navigation(page: Int, select: (Int) -> Unit) {
 private fun ApplyPill(model: MobileModel) {
     Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
         Button("Переподключить VPN", Modifier.floating(An.floating, 9999), icon = R.drawable.an_refresh, shape = An.pill,
-            enabled = model.available && !model.saving && model.refreshing == null && model.config.node != null,
+            enabled = model.available && !model.saving && model.refreshing == null && model.canConnect,
             click = model::reconnect)
     }
 }
@@ -105,7 +105,7 @@ private fun SteerApp(model: MobileModel, connect: () -> Unit) {
                 horizontalArrangement = Arrangement.spacedBy(An.inline),
                 verticalAlignment = Alignment.CenterVertically) {
                 Label(if (page == 0) "SteerUI" else tabs[page].first, Modifier.weight(1f), type.title)
-                if (page == 0) Badge("Steer 2.5.1") else {
+                if (page == 0) Badge("Steer 2.6.0 RC") else {
                     StatusDot(model.tunnel.ready, model.waiting)
                     Hint(if (model.tunnel.ready) "VPN включён" else if (model.waiting) "Подключение" else "VPN выключен")
                 }
@@ -127,6 +127,7 @@ private fun SteerApp(model: MobileModel, connect: () -> Unit) {
         Divider()
         Navigation(page) { page = it }
     }
+    model.config.nodes.find { it.id == model.xs.details }?.let { XScreen(model, it) }
     if (dns) Dns(model) { dns = false }
 }
 
@@ -142,18 +143,23 @@ internal fun amount(bytes: Long): String {
 private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: () -> Unit, dns: () -> Unit) {
     val t = m.tunnel
     val current = if (t.started) m.config.nodes.find { it.id == t.active } else m.config.node
+    val profile = current?.takeIf { it.xs }?.let { m.xs.profiles[it.id] }
     val preparing = m.waiting && m.refreshing != null
     val status = when {
         !m.available -> "Проверка VPN…"
         t.ready -> "VPN подключён"
         preparing -> "Обновление списков"
         t.started || m.waiting -> "Подключение…"
+        profile?.pending == true -> "Ждём одобрения"
+        profile?.revoked == true -> "Доступ отозван"
+        profile?.invalid == true -> "Профиль недоступен"
         else -> "VPN отключён"
     }
     val action = when {
         t.started -> "Отключить"
         preparing -> "Отменить"
         current == null -> "Добавить узел"
+        current.xs && !m.canConnect -> "Открыть профиль"
         else -> "Подключить"
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 16.dp),
@@ -165,14 +171,18 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
             }
             if (preparing) Hint(m.config.byId[m.refreshing]?.name.orEmpty())
             if (current != null || t.started) {
-                Row(Modifier.fillMaxWidth().tap(click = nodes), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().tap {
+                    if (current?.xs == true) m.xs.open(current) else nodes()
+                }, verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Heading(current?.title ?: "Узел вне списка")
-                        if (current != null) Code("${current.protocol} · ${current.address}")
+                        if (current?.xs == true) Hint("${current.protocol} · ${profile.status(current)}")
+                        else if (current != null) Code("${current.protocol} · ${current.address}")
                     }
                     Glyph(R.drawable.an_right)
                 }
             } else Hint("Добавьте ссылку на узел или подписку")
+            if (current?.xs == true) XSummary(m, current, profile)
             Button(action, Modifier.fillMaxWidth(), if (t.ready) Tone.Secondary else Tone.Primary,
                 if (current == null && !t.started) R.drawable.an_plus else R.drawable.an_power,
                 enabled = m.available && (t.started || preparing || !m.saving && !m.waiting && m.refreshing == null)) {
@@ -180,8 +190,16 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
                     t.started -> m.stop()
                     preparing -> m.cancelPreparation()
                     current == null -> nodes()
+                    current.xs && !m.canConnect -> m.xs.open(current)
                     else -> connect()
                 }
+            }
+        }
+        if (current?.xs == true) {
+            Row(horizontalArrangement = Arrangement.spacedBy(An.inline)) {
+                Button("Профиль", Modifier.weight(1f), Tone.Secondary, R.drawable.an_nodes) { m.xs.open(current) }
+                if (t.started && profile?.version == 2)
+                    Button("Перестроить", Modifier.weight(1f), Tone.Secondary, R.drawable.an_refresh, click = m::rebuild)
             }
         }
         Card {
@@ -192,7 +210,7 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
             }
             Divider()
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Hint("Заблокировано потоков", Modifier.weight(1f))
+                Hint(if (t.path != null) "Отклонено пакетов" else "Заблокировано потоков", Modifier.weight(1f))
                 Code(t.blocked.toString())
             }
         }

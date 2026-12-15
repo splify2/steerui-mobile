@@ -6,6 +6,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -222,7 +227,7 @@ internal fun Switch(label: String, checked: Boolean, enabled: Boolean = true, to
 
 @Composable
 internal fun Field(label: String, value: String, lines: Int = 1, error: Boolean = false,
-                   mono: Boolean = false, change: (String) -> Unit) {
+                   mono: Boolean = false, password: Boolean = false, change: (String) -> Unit) {
     var focus by remember { mutableStateOf(false) }
     val line = when {
         error -> colors.dangerInk
@@ -237,15 +242,19 @@ internal fun Field(label: String, value: String, lines: Int = 1, error: Boolean 
             .heightIn(min = An.touch).padding(12.dp),
             textStyle = (if (mono) type.code else type.body).copy(color = colors.text),
             cursorBrush = SolidColor(colors.selectedInk), singleLine = lines == 1,
+            keyboardOptions = if (password) KeyboardOptions(keyboardType = KeyboardType.Password)
+                else KeyboardOptions.Default,
+            visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
             minLines = minOf(lines, 4), maxLines = lines)
     }
 }
 
 @Composable
 internal fun Sheet(title: String, dismiss: () -> Unit, confirm: String, enabled: Boolean = true,
-                   danger: Boolean = false, scroll: Boolean = true, closeOnly: Boolean = false, save: () -> Unit,
+                   danger: Boolean = false, scroll: Boolean = true, closeOnly: Boolean = false, secure: Boolean = false, save: () -> Unit,
                    body: @Composable ColumnScope.() -> Unit) {
-    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false,
+        securePolicy = if (secure) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit)) {
         Box(Modifier.fillMaxSize().imePadding().padding(16.dp), contentAlignment = Alignment.Center) {
             Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().floating(An.dialog, 16).background(colors.card, An.card)
                 .border(1.dp, colors.border, An.card).padding(16.dp),
