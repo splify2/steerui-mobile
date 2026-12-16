@@ -60,7 +60,8 @@ FetchContent_Declare(ngtcp2
     URL_HASH SHA256=2a34d2484ba17847a5d11965704e9dd0fac4c6d8efc75ffe1ec7de66d8c6b6fb
     PATCH_COMMAND "${STEER_PATCH}" -l -p1 -i "${STEER}/build/ngtcp2/patches/0001-brutal-congestion-control.patch"
     COMMAND "${STEER_PATCH}" -l -p1 -i "${STEER}/build/ngtcp2/patches/0002-set-cc-brutal.patch"
-    COMMAND "${STEER_PATCH}" -l -p1 -i "${STEER}/build/ngtcp2/patches/0003-v1-only-version-information.patch")
+    COMMAND "${STEER_PATCH}" -l -p1 -i "${STEER}/build/ngtcp2/patches/0003-v1-only-version-information.patch"
+    COMMAND "${STEER_PATCH}" -l -p1 -i "${STEER}/build/ngtcp2/patches/0004-packet-observer.patch")
 FetchContent_GetProperties(ngtcp2)
 if(NOT ngtcp2_POPULATED)
     FetchContent_Populate(ngtcp2)
