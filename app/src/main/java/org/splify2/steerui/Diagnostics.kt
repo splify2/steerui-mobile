@@ -6,6 +6,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -31,6 +32,7 @@ internal fun Dns(m: MobileModel, dismiss: () -> Unit) {
 
 @Composable
 internal fun Journal(m: MobileModel) {
+    val context = LocalContext.current
     LazyColumn(contentPadding = PaddingValues(bottom = 16.dp)) {
         item {
             Card {
@@ -44,6 +46,13 @@ internal fun Journal(m: MobileModel) {
                 Heading("События Steer")
                 Hint("Последние 200 строк, новые сверху. Тег в logcat — Steer")
                 if (m.logs.isEmpty()) Hint("События появятся после подключения")
+                else Button("Отправить журнал", Modifier.fillMaxWidth(), Tone.Secondary) {
+                    val text = "SteerUI ${BuildConfig.VERSION_NAME}, Steer ${BuildConfig.STEER_VERSION}, Android ${android.os.Build.VERSION.RELEASE}\n" +
+                        m.logs.joinToString("\n")
+                    val send = android.content.Intent(android.content.Intent.ACTION_SEND)
+                        .setType("text/plain").putExtra(android.content.Intent.EXTRA_TEXT, text)
+                    context.startActivity(android.content.Intent.createChooser(send, "Отправить журнал"))
+                }
             }
             Spacer(Modifier.height(16.dp))
         }
