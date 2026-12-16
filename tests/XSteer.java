@@ -19,6 +19,10 @@ public class XSteer {
     static native void routes();
     static native void breakdown();
     static native int tun();
+    static native int legacySocket();
+    static native void legacyHandshake(int mtu);
+    static native void legacyPacket();
+    static native void closeLegacy();
     static native int quicAttempts();
     static byte[] legacy;
     static native int directSocket();
@@ -121,7 +125,7 @@ public class XSteer {
             assert !vector(link, bytes(code));
         }
         legacy = Core.xsImport(bytes("xs://6Gtidge6FqhO_0LhrAWpRiyYaKdLZF_gib_HePLC9GU@203.0.113.7:443"
-            + "?pk=QYkH5bWOsEOCgIMldHPATSG7yvNyJ8st7o_HMelWKxs&ip=10.77.0.2/24#Узел"), null, false);
+            + "?pk=Xf7dO2vUf2-ijuFdlp1bsOpTd01Ii9r53xxuASSz7yI&ip=10.77.0.2/24#Узел"), null, false);
         assert legacy != null && Core.xsInfo(legacy)[2]==1 && Core.xsInfo(legacy)[4]==0;
         assert Core.xsConfigure(legacy, bytes("tcp"), null)!=null;
         byte[] link = Core.xsExport(legacy);
@@ -223,27 +227,52 @@ public class XSteer {
         vectors();
         vault(dir);
         routes();
+        long[] counters = Core.stats();
+        assert Arrays.equals(Arrays.copyOfRange(counters,3,counters.length),new long[]{11,6,1,1,2,1})
+            : Arrays.toString(counters);
+        System.out.println("Block reasons / MTU updates / ICMP checksums + DNS quote / EAGAIN retry + timeout + stop OK");
         System.out.println("Packet split / list ports / RST / DNS NAT + learning / IPv6 direct + block OK");
         System.out.println("ICMP + quoted errors / GRE / ESP / split TCP / fragmented DNS NAT / overlap rejection / drop + direct + recovery OK");
         byte[] profile=provision();
         assert !Core.xsRefresh() && !Core.xsNetworkChanged() && !Core.xsSelect(bytes("FR"));
         int fd=tun();
+        if (args.length>1 && args[1].equals("legacy-refuse")) {
+            // In 2.7.1 a failed v1 dial ends the session. No live fallback remains.
+            allowed=-1;
+            assert Core.xsRun(new XSteer(),fd,legacy,bytes("proxy"),bytes("1.1.1.1"))==1;
+            long[] v=new long[18];
+            Core.xsStats(v);
+            assert protects.get()>0 && v[15]==2 && v[16]==0 && v[17]==0;
+            assert !Core.xsNetworkChanged() && Core.stats()[0]==0;
+            System.out.println("Legacy xsteer protect refusal / terminal state OK");
+            store.delete();
+            Files.delete(dir);
+            return;
+        }
         if (args.length>1 && args[1].equals("legacy")) {
+            allowed=legacySocket();
             AtomicInteger status=new AtomicInteger(-1);
             Thread t=new Thread(() -> status.set(Core.xsRun(new XSteer(),fd,legacy,bytes("proxy"),bytes("1.1.1.1"))));
             t.setDaemon(true);
             t.start();
             long[] v=new long[18];
-            waitFor(() -> { Core.xsStats(v); return v[16]==1; });
-            assert v[15]==2 && v[17]==0;
+            legacyHandshake(1280);
+            waitFor(() -> { Core.xsStats(v); return v[0]==1 && v[5]==1280; });
+            assert v[16]==0 && v[17]==0;
             assert !Core.xsReconfigure(bytes("quic"),null);
             int attempts=protects.get();
+            allowed=legacySocket();
             Core.networkChanged();
             assert Core.xsNetworkChanged();
-            waitFor(() -> protects.get()>attempts);
+            legacyHandshake(1200);
+            waitFor(() -> { Core.xsStats(v); return v[0]==1 && v[5]==1200; });
+            assert protects.get()>attempts;
+            legacyPacket();
+            assert Core.stats()[7]==counters[7]+1;
             Core.xsStop();
             t.join(5000);
             assert status.get()==0;
+            closeLegacy();
             System.out.println("Legacy xsteer path rebuild on same TUN OK");
             store.delete();
             Files.delete(dir);

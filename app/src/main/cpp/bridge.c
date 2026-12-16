@@ -145,9 +145,16 @@ JNIEXPORT jboolean JNICALL JNI(change)(JNIEnv *env, jclass cls, jbyteArray link)
 }
 
 JNIEXPORT jlongArray JNICALL JNI(stats)(JNIEnv *env, jclass cls) {
-    jlong values[] = {atomic_load(&running), atomic_load(&uploaded), atomic_load(&downloaded), atomic_load(&blocked)};
-    jlongArray a = (*env)->NewLongArray(env, 4);
-    if (a) (*env)->SetLongArrayRegion(env, a, 0, 4, values);
+    jlong values[4+BLOCKED_REASONS] = {atomic_load(&running), atomic_load(&uploaded), atomic_load(&downloaded)};
+    // Sum this snapshot so concurrent drops never put the displayed total
+    // out of sync with its breakdown.
+    for (int i=0; i<BLOCKED_REASONS; ++i) {
+        values[4+i] = atomic_load(&blocked_by[i]);
+        values[3] += values[4+i];
+    }
+    jsize count = sizeof values / sizeof values[0];
+    jlongArray a = (*env)->NewLongArray(env, count);
+    if (a) (*env)->SetLongArrayRegion(env, a, 0, count, values);
     return a;
 }
 

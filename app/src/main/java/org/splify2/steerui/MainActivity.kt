@@ -255,10 +255,12 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
                 StatPair("Отправлено", amount(t.up), Modifier.weight(1f))
             }
             Divider()
+            val packets = t.path != null || t.awg != null
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Hint(if (t.path != null || t.awg != null) "Отклонено пакетов" else "Заблокировано потоков", Modifier.weight(1f))
+                Hint(if (packets) "Отклонено пакетов" else "Заблокировано потоков", Modifier.weight(1f))
                 Code(t.blocked.toString())
             }
+            if (packets && m.blockedSummary.isNotEmpty()) Hint(m.blockedSummary)
         }
         Column(verticalArrangement = Arrangement.spacedBy(An.row)) {
             ListRow("Правила · ${m.config.rules.size}", "По умолчанию — ${actions[m.config.fallback]}",

@@ -10,6 +10,13 @@
 #include <unistd.h>
 
 atomic_llong uploaded, downloaded, blocked;
+atomic_llong blocked_by[BLOCKED_REASONS];
+
+void count_blocked(enum block_reason reason) {
+    atomic_fetch_add(&blocked_by[reason],1);
+    atomic_fetch_add(&blocked,1);
+}
+
 static pthread_mutex_t nodes = PTHREAD_MUTEX_INITIALIZER;
 static struct endpoint *current;
 static int inloop, direct_only;
@@ -41,7 +48,7 @@ static int filter(void *ctx, const struct flow_key *key, int udp) {
     enum action act=lookup(key);
     trace_route(key,act);
     if (act != BLOCK) return 0;
-    atomic_fetch_add(&blocked, 1);
+    count_blocked(BLOCKED_RULE);
     return -1;
 }
 

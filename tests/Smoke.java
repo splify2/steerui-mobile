@@ -79,7 +79,8 @@ public class Smoke {
         assert Core.stats()[0]==1;
         Core.traceContext(true,1,true);
         packets();
-        assert Core.stats()[3]==2;
+        long[] counters=Core.stats();
+        assert counters.length==9 && counters[3]==2 && counters[4]==2;
         if (hy) {
             Core.networkChanged();
             assert !Core.change(bytes(links[0]));

@@ -33,6 +33,13 @@ internal data class Tunnel(
 )
 internal data class Installed(val id: String, val label: String)
 
+internal fun blockedReasons(stats: LongArray): String = buildList {
+    for ((index, label) in listOf("правила", "обрыв", "очередь", "размер", "прочее").withIndex()) {
+        val count = stats.getOrNull(4 + index) ?: continue
+        if (count > 0) add("$label $count")
+    }
+}.joinToString(" · ")
+
 internal class MobileModel(private val app: Application) : AndroidViewModel(app) {
     var config by mutableStateOf(Settings())
         private set
@@ -43,6 +50,8 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
     var testing by mutableStateOf(false)
     var tunnel by mutableStateOf(Tunnel())
     var logs by mutableStateOf(listOf<String>())
+    var blockedSummary by mutableStateOf("")
+        private set
     var installed by mutableStateOf(listOf<Installed>())
     var available by mutableStateOf(false)
     var waiting by mutableStateOf(false)
@@ -89,6 +98,8 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                     xs.errors[tunnel.active] = path.error
                 tunnel.terminal?.let { xs.errors[tunnel.active] = it }
                 if (tunnel.started) {
+                    // Keep the last breakdown with the log after :vpn exits.
+                    blockedSummary = blockedReasons(s)
                     starting?.cancel()
                     waiting = false
                     // A settings write may have finished while the UI was unbound.
@@ -310,6 +321,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
 
     private fun launchService() {
         logs = emptyList()
+        blockedSummary = ""
         try {
             app.startForegroundService(Intent(app, TunnelService::class.java))
             starting = viewModelScope.launch {

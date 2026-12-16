@@ -138,8 +138,9 @@ JNIEXPORT void JNICALL Java_Smoke_dns(JNIEnv *env, jclass cls) {
 
 // The offline fixture has only anonymous socket pairs. Use read/write
 // for these descriptors in sandboxes without send/recv syscalls.
+extern _Thread_local int legacy_stream;
 ssize_t __wrap_send(int fd, const void *buf, size_t n, int flags) {
-    assert(idle_fixture || testing_tls || fd==control[0] || fd==relay[0] || fd==direct[0]);
+    assert(idle_fixture || testing_tls || fd==control[0] || fd==relay[0] || fd==direct[0] || fd==legacy_stream);
     if (idle_fixture) {
         struct iovec vec={(void *)buf,n};
         struct msghdr msg={.msg_iov=&vec,.msg_iovlen=1};
@@ -148,7 +149,7 @@ ssize_t __wrap_send(int fd, const void *buf, size_t n, int flags) {
     return write(fd,buf,n);
 }
 ssize_t __wrap_recv(int fd, void *buf, size_t n, int flags) {
-    assert(idle_fixture || testing_tls || fd==control[0] || fd==relay[0] || fd==direct[0]);
+    assert(idle_fixture || testing_tls || fd==control[0] || fd==relay[0] || fd==direct[0] || fd==legacy_stream);
     if (flags & MSG_DONTWAIT) assert(!fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_NONBLOCK));
     return read(fd,buf,n);
 }

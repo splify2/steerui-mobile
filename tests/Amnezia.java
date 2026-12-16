@@ -167,6 +167,7 @@ public class Amnezia {
             XSteer.directSocket();
             packets(wg);
             XSteer.waitFor(() -> Core.stats()[3]==3);
+            assert Arrays.equals(Arrays.copyOfRange(Core.stats(),4,9),new long[]{3,0,0,0,0});
             long[] stats=Core.awgStats();
             assert stats[0]==(wg?156:136) && stats[1]==stats[0]+16 && stats[2]==0 && stats[3]==0 && stats[4]==0;
             assert Core.stats()[3]==3 && Core.stats()[1]>0 && Core.stats()[2]>0;

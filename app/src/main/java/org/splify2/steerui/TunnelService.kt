@@ -141,7 +141,7 @@ class TunnelService : VpnService() {
     }
 
     private fun snapshot() {
-        val values = if (started) Core.stats() else LongArray(4)
+        val values = if (started) Core.stats() else LongArray(9)
         if (started && trace) Core.traceRead()?.decodeToString()?.lineSequence()
             ?.filter { it.isNotEmpty() }?.forEach(::record)
         val reply = Message.obtain(null, STATUS)

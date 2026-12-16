@@ -4,6 +4,7 @@
 #include "jni_mobile.h"
 #include "xs_router.h"
 #include "xsfd.h"
+#include "xshake.h"
 #include "mobile.h"
 #include "httpc.h"
 #include "xsinvite.h"
@@ -12,6 +13,7 @@
 #include "reality.h"
 #include <arpa/inet.h>
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -19,7 +21,7 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
-// The mock hub never establishes a data channel. Supply a recovered
+// The mock v2 hub never establishes a data channel. Supply a recovered
 // snapshot separately, after the real client has stopped.
 JNIEXPORT void JNICALL Java_XSteer_breakdown(JNIEnv *env,jclass cls) {
     struct xs_fd_stats v={.up=1,.resets=8,.dropped=1744,.drops={1,2,3,4,5,6,7,1716},
@@ -83,8 +85,58 @@ int __wrap_http_get_prepared(const struct http_req *q,struct http_resp *r,char *
     return q->body_cb(q->cb_arg,https,https_n);
 }
 
+// Steer 2.7.1 exits on the first legacy dial failure. Exercise stop/rebuild
+// on an established v1 path, with a different negotiated MTU on each dial.
+static atomic_int next_stream=-1;
+static int hub=-1, previous_hub=-1;
+_Thread_local int legacy_stream=-1;
+JNIEXPORT jint JNICALL Java_XSteer_legacySocket(JNIEnv *env,jclass cls) {
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET,0,pair));
+    previous_hub=hub;
+    hub=pair[1];
+    atomic_store(&next_stream,pair[0]);
+    return pair[0];
+}
+
+JNIEXPORT void JNICALL Java_XSteer_legacyHandshake(JNIEnv *env,jclass cls,jint mtu) {
+    struct xs_secrets sec={.has_priv=1};
+    memset(sec.priv,3,32);
+    struct xs_hs hs={0};
+    struct tls13_keys tx={0},rx={0};
+    uint8_t buf[4096],pub[32];
+    size_t len;
+    ssize_t n=read(hub,buf,sizeof buf);
+    assert(n>0 && !xs_hs_server_read(&hs,&sec,buf,n,pub));
+    if (previous_hub>=0) close(previous_hub);
+    assert(!xs_hs_server_write(&hs,mtu,buf,sizeof buf,&len,&tx,&rx));
+    assert(write(hub,buf,len)==len);
+    n=read(hub,buf,sizeof buf);
+    assert(n>0 && !xs_hs_server_confirm(&hs,&rx,buf,n,&len) && len==n);
+    xs_hs_wipe(&hs);
+    tls13_keys_free(&tx);
+    tls13_keys_free(&rx);
+}
+
+JNIEXPORT void JNICALL Java_XSteer_closeLegacy(JNIEnv *env,jclass cls) {
+    close(hub);
+}
+
+int __real_getsockopt(int,int,int,void *,socklen_t *);
+int __wrap_getsockopt(int fd,int level,int opt,void *value,socklen_t *len) {
+    if (fd>=0 && fd==legacy_stream && level==SOL_SOCKET && opt==SO_ERROR) {
+        *(int *)value=0; // the mocked connect below succeeded
+        return 0;
+    }
+    return __real_getsockopt(fd,level,opt,value,len);
+}
+
 int __real_socket(int,int,int);
 int __wrap_socket(int family,int type,int proto) {
+    if (offline && family==AF_INET && type==SOCK_STREAM) {
+        legacy_stream=atomic_exchange(&next_stream,-1);
+        if (legacy_stream>=0) return legacy_stream;
+    }
     if (offline && family==AF_INET) return open("/dev/null",O_RDWR|O_CLOEXEC);
     return __real_socket(family,type,proto);
 }
@@ -165,6 +217,144 @@ static int packet(int fd,uint8_t *buf) {
 static void quiet(int fd) {
     struct pollfd event={fd,POLLIN};
     assert(poll(&event,1,40)==0);
+}
+
+static unsigned checksum(const uint8_t *p, size_t n) {
+    unsigned sum=0;
+    for (size_t i=0;i<n;i+=2) sum+=(p[i]<<8)+p[i+1];
+    while (sum>>16) sum=(sum&65535)+(sum>>16);
+    return sum^65535;
+}
+
+static void expect_mtu(int tun,uint8_t *ip,size_t len,unsigned mtu) {
+    uint8_t buf[1600];
+    unsigned hl=(ip[0]&15)*4;
+    ip[10]=ip[11]=0;
+    unsigned sum=checksum(ip,hl);
+    ip[10]=sum>>8;
+    ip[11]=sum;
+    assert(write(tun,ip,len)==len);
+    int n=packet(tun,buf);
+    assert(n==28+hl+8 && buf[0]==0x45 && buf[2]==0 && buf[3]==n && buf[9]==1);
+    assert(!memcmp(buf+12,ip+16,4) && !memcmp(buf+16,ip+12,4));
+    assert(buf[20]==3 && buf[21]==4 && !buf[24] && !buf[25]);
+    assert(buf[26]*256+buf[27]==mtu && !memcmp(buf+28,ip,hl+8));
+    assert(!checksum(buf,20) && !checksum(buf+20,n-20));
+}
+
+JNIEXPORT void JNICALL Java_XSteer_legacyPacket(JNIEnv *env,jclass cls) {
+    uint8_t ip[1280]={0x45,0,5,0,1,3,0x40,0,64,1,0,0,10,77,0,2,10,77,0,1,8,0,0xf7,0xff};
+    expect_mtu(host[1],ip,sizeof ip,1200);
+}
+
+static void path_mtu(int tun,int peer,struct packet_router *r) {
+    uint8_t ip[1600], buf[1600], data[1240]={1,2,3,4};
+    // Same TCP flow, unchanged TUN MTU. Only the core's MTU changes.
+    size_t n=tcp_build(ip,sizeof ip,r->local,inet_addr("192.0.2.8"),42101,80,6,7,
+                       TCP_ACK,data,sizeof data,2000,0,-1);
+    assert(n==1280);
+    ip[6]=0x40;
+    atomic_store(&r->mtu,1200);
+    expect_mtu(tun,ip,n,1200);
+    atomic_store(&r->mtu,1280);
+    assert(write(tun,ip,n)==n && packet(peer,buf)==n && !memcmp(buf,ip,n));
+
+    // DF clear, IPv4 options, and the original DNS address/checksum in the quote.
+    int u[2];
+    struct tun_dev writer={.fd=pair_fd(u)};
+    assert(!udp_write_to_client(&writer,r->local,inet_addr("9.9.9.9"),42003,53,data,1200,1));
+    n=packet(u[1],ip);
+    close(u[0]); close(u[1]);
+    assert(n==1228 && !ip[6]);
+    memmove(ip+24,ip+20,n-20);
+    memset(ip+20,1,4);
+    ip[0]=0x46;
+    ip[3]+=4;
+    atomic_store(&r->mtu,1220);
+    expect_mtu(tun,ip,n+4,1220);
+    quiet(peer);
+    assert(atomic_load(&blocked_by[BLOCKED_SIZE])==2 && !r->tun_failed);
+    atomic_store(&r->mtu,1280);
+}
+
+// Only ip_frag.c uses this hook. EAGAIN and poll are real.
+// Avoid racing a reader thread against a 5 ms deadline on a loaded host.
+static atomic_int drain_peer=-1, signal_stop=-1, write_error;
+ssize_t xs_test_write(int fd,const void *buf,size_t n) {
+    int error=atomic_exchange(&write_error,0);
+    if (error) { errno=error; return -1; }
+    ssize_t sent=write(fd,buf,n);
+    if (sent>=0 || errno!=EAGAIN) return sent;
+    int stop=atomic_exchange(&signal_stop,-1);
+    if (stop>=0) wake_router(stop);
+    int peer=atomic_exchange(&drain_peer,-1);
+    if (peer>=0) {
+        uint8_t pad[1600];
+        while (read(peer,pad,sizeof pad)>0) assert(pad[0]==0);
+        assert(errno==EAGAIN);
+    }
+    errno=EAGAIN;
+    return -1;
+}
+
+static void fill_queue(int fd) {
+    uint8_t pad[512]={0};
+    int count=0;
+    while (write(fd,pad,sizeof pad)==sizeof pad) count++;
+    assert(count && errno==EAGAIN);
+}
+
+// The router must continue reading TUN after a stalled proxy write.
+static void direct_barrier(int tun,int direct) {
+    uint8_t src6[16]={0xfd}, dst6[16]={0x20,1,0x0d,0xb8}, buf[1600];
+    struct tun_dev device={.fd=tun};
+    assert(!udp_write_to_client6(&device,src6,dst6,42002,443,(uint8_t *)"next",4,1));
+    assert(packet(direct,buf)==52 && !memcmp(buf+48,"next",4));
+}
+
+static void backpressure(int tun,int direct,int peer,struct packet_router *r) {
+    int cap=1024;
+    // Some sandboxes forbid setsockopt even on socketpairs. Fill the
+    // default buffer to EAGAIN in that case, just like the small one.
+    if (setsockopt(r->proxy,SOL_SOCKET,SO_SNDBUF,&cap,sizeof cap))
+        assert(errno==EPERM || errno==EACCES);
+    uint8_t buf[1600], ip[32]={0x45,0,0,32,1,3,0,0,64,47};
+    uint32_t dst=inet_addr("192.0.2.9");
+    memcpy(ip+12,&r->local,4);
+    memcpy(ip+16,&dst,4);
+    long long before=atomic_load(&uploaded);
+    fill_queue(r->proxy);
+    atomic_store(&drain_peer,peer);
+    assert(write(tun,ip,32)==32);
+    direct_barrier(tun,direct);
+    assert(atomic_load(&drain_peer)==-1 && packet(peer,buf)==32 && !memcmp(buf,ip,32));
+    assert(atomic_load(&uploaded)==before+12 && !atomic_load(&blocked_by[BLOCKED_QUEUE]));
+    quiet(peer);
+
+    atomic_store(&write_error,ENOBUFS);
+    assert(write(tun,ip,32)==32 && packet(peer,buf)==32 && !memcmp(buf,ip,32));
+    atomic_store(&write_error,EIO);
+    assert(write(tun,ip,32)==32);
+    direct_barrier(tun,direct);
+    assert(atomic_load(&blocked_by[BLOCKED_OTHER])==1);
+
+    fill_queue(r->proxy);
+    // Two bursts in the reverse direction while the core isn't reading.
+    uint8_t inbound[32];
+    memcpy(inbound,ip,32);
+    memcpy(inbound+12,ip+16,4);
+    memcpy(inbound+16,ip+12,4);
+    assert(write(tun,ip,32)==32);
+    for (int i=0;i<64;i++) {
+        inbound[31]=i;
+        assert(write(peer,inbound,32)==32);
+    }
+    direct_barrier(tun,direct);
+    for (int i=0;i<64;i++) assert(packet(tun,buf)==32 && buf[31]==i);
+    assert(atomic_load(&blocked_by[BLOCKED_QUEUE])==1 && atomic_load(&uploaded)==before+24);
+    // Stopping during a wait must neither count a drop nor drain the shared eventfd.
+    atomic_store(&signal_stop,r->stop);
+    for (int i=0;i<32;i++) assert(write(tun,ip,32)==32);
 }
 
 static void split(int fd,const uint8_t *ip,size_t len,int boundary) {
@@ -259,6 +449,8 @@ static void l3(int *t,int *d,int *x,struct packet_router *r) {
     uint32_t forbidden=inet_addr("198.51.100.2");
     memcpy(ip+16,&forbidden,4);
     assert(write(t[1],ip,n)==n && packet(t[1],buf)>28 && buf[9]==1);
+    ip[9]=47; // raw IP blocked by AllowedIPs, no reject reply
+    assert(write(t[1],ip,n)==n);
     quiet(d[1]); // AllowedIPs still apply during an outage
     n=tcp_build(ip,sizeof ip,local,remote,42014,443,5,0,TCP_SYN,NULL,0,2000,1100,0);
     assert(write(t[1],ip,n)==n && packet(t[1],buf)>=40 && (buf[33]&TCP_RST));
@@ -308,9 +500,14 @@ JNIEXPORT void JNICALL Java_XSteer_routes(JNIEnv *env,jclass cls) {
     assert(packet(t[1],buf)>48 && buf[6]==58);
     assert(atomic_load(&blocked)==2);
     l3(t,d,x,&r);
-    assert(write(r.stop,&(uint64_t){1},8)==8);
+    assert(atomic_load(&blocked_by[BLOCKED_RULE])==6 && atomic_load(&blocked_by[BLOCKED_DOWN])==1);
+    path_mtu(t[1],x[1],&r);
+    backpressure(t[1],d[1],x[1],&r);
     pthread_join(thread,NULL);
-    assert(!r.failed);
+    uint64_t event;
+    assert(!r.failed && read(r.stop,&event,sizeof event)==8 && event==1);
+    assert(atomic_load(&blocked)==11 && atomic_load(&blocked_by[BLOCKED_QUEUE])==1);
+    assert(read(t[0],buf,sizeof buf)==32); // stopped before draining the burst
     for (int i=0;i<2;++i) { close(d[i]); close(x[i]); close(t[i]); }
     close(r.stop);
 }

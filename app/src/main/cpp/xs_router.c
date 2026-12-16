@@ -19,8 +19,8 @@ void wake_router(int fd) {
     while (write(fd,&(uint64_t){1},8) < 0 && errno == EINTR) {}
 }
 
-// Packet sockets and TUN are nonblocking. Under backpressure drop the
-// complete packet. A partial datagram must never become a second packet.
+// Direct traffic and locally generated TUN replies are nonblocking.
+// A partial datagram must never become a second packet.
 static int forward(int fd, const uint8_t *p, size_t n) {
     ssize_t len;
     do len = write(fd,p,n); while (len < 0 && errno == EINTR);
@@ -101,9 +101,31 @@ static void reject(int tun, const struct flow_key *k, const uint8_t *p, size_t n
             k->dport,k->sport,(k->tcp_flags&TCP_ACK) ? k->ack : 0,ack,TCP_RST|TCP_ACK,
             NULL,0,0,0,-1,NULL);
     } else len = icmp_unreach_build(reply,sizeof reply,p,n);
+    count_blocked(BLOCKED_RULE);
     if (len) forward(tun,reply,len);
     if (k->proto==6) trace_result(k,1);
-    atomic_fetch_add(&blocked,1);
+}
+
+static void frag_needed(struct packet_router *m, const struct datagram *d, int mtu) {
+    const uint8_t *p=d->ip;
+    // We replay existing fragments but don't split new packets, even
+    // with DF clear. Never quote a reassembled header or an ICMP error.
+    if (d->parts || p[0]>>4!=4) return;
+    if (p[9]==1) {
+        unsigned type=p[(p[0]&15)*4];
+        if (type==3 || type==4 || type==5 || type==11 || type==12) return;
+    }
+    // Keep the core's RFC 792 quote (including IPv4 options) and addresses.
+    // Only the ICMP code and next-hop MTU change from port unreachable.
+    uint8_t reply[20+8+60+8], before[8];
+    size_t len=icmp_unreach_build(reply,sizeof reply,p,d->len);
+    if (!len) return;
+    memcpy(before,reply+20,8);
+    reply[21]=4;
+    reply[26]=mtu>>8;
+    reply[27]=mtu;
+    adjust(reply+22,before,reply+20,8,0);
+    if (!forward(m->tun,reply,len)) atomic_fetch_add(&m->tun_failed,1);
 }
 
 // ip_parse is a TCP/UDP parser. Other IPv4 protocols have no ports in
@@ -158,10 +180,12 @@ int awg_dns_allowed(struct packet_router *m) {
     return 0;
 }
 
-static void outbound(struct packet_router *m, struct route *table, struct datagram *d) {
+enum burst_action { BURST_NEXT, BURST_END, BURST_STOP };
+
+static enum burst_action outbound(struct packet_router *m, struct route *table, struct datagram *d) {
     struct flow_key k = {0};
     size_t off;
-    if (!parse(d,&k,&off)) return;
+    if (!parse(d,&k,&off)) return BURST_NEXT;
     uint8_t *p=d->ip;
     struct flow_key orig=k;
     trace_start(&orig,d->len-off);
@@ -170,7 +194,7 @@ static void outbound(struct packet_router *m, struct route *table, struct datagr
         // xs_conf (including AllowedIPs) and the hub support IPv4 only.
         act = lookup(&k) == DIRECT ? DIRECT : BLOCK;
     } else {
-        if (!m->awg && k.src != m->local) return;
+        if (!m->awg && k.src != m->local) return BURST_NEXT;
         if (k.dport == 53) dns_target(&k);
         int syn = k.proto == 6 && (k.tcp_flags & TCP_SYN);
         struct route *r = k.v6==orig.v6 ? find_route(table,&k,syn || k.proto!=6) : NULL;
@@ -199,14 +223,29 @@ static void outbound(struct packet_router *m, struct route *table, struct datagr
         // the configured resolver, keeping the original address for replies.
         forward(m->direct,p,d->len);
     } else if (act == PROXY) {
-        int mtu = atomic_load(&m->mtu);
-        if (mtu > 0 && send_datagram_fd(m->proxy,d,mtu)) {
+        struct proxy_send proxy={.stop=m->stop,.mtu=&m->mtu};
+        switch (send_datagram_fd(m->proxy,d,&proxy)) {
+        case DG_SENT:
             atomic_fetch_add(&uploaded,d->len-off);
             if (m->awg) atomic_fetch_add(&m->tx,d->len);
             if (d->len>off) trace_sent(&orig);
-        } else atomic_fetch_add(&blocked,1);
+            break;
+        case DG_DOWN: count_blocked(BLOCKED_DOWN); break;
+        case DG_QUEUE: count_blocked(BLOCKED_QUEUE); break;
+        case DG_SIZE:
+            count_blocked(BLOCKED_SIZE);
+            // Quote the client's DNS destination and transport checksum.
+            if (k.dport==53) translate(p,0,flow_dst_bytes(&orig),k.proto==17);
+            frag_needed(m,d,proxy.limit);
+            break;
+        case DG_ERROR: count_blocked(BLOCKED_OTHER); break;
+        case DG_STOP: return BURST_STOP;
+        }
+        // Don't stack 32 waits before servicing the other descriptors.
+        if (proxy.deadline) return BURST_END;
     } else if (k.proto==6 || k.proto==17) reject(m->tun,&orig,p,d->len,off);
-    else atomic_fetch_add(&blocked,1);
+    else count_blocked(BLOCKED_RULE);
+    return BURST_NEXT;
 }
 
 // ICMP errors can come from an intermediate router. Match the quoted
@@ -255,7 +294,7 @@ static void inbound(struct packet_router *m, struct route *table, struct datagra
         if (k.proto == 17) dns_learn(p+off,get16(p+off-4)-8);
         translate(p,1,r->original,k.proto==17);
     }
-    if (send_datagram_fd(m->tun,d,65535)) {
+    if (send_datagram_fd(m->tun,d,NULL)==DG_SENT) {
         atomic_fetch_add(&downloaded,d->len-off);
         if (m->awg) atomic_fetch_add(&m->rx,d->len);
         if (d->len>off || (k.tcp_flags&TCP_RST)) {
@@ -284,7 +323,7 @@ void *packet_loop(void *arg) {
         int rc = poll(f,4,-1);
         if (rc < 0 && errno == EINTR) continue;
         if (rc < 0) break;
-        if (f[3].revents) { free(table); fragments_free(cache); return NULL; }
+        if (f[3].revents) goto stopped;
         for (int i=0; i<3; ++i) {
             if (!f[i].revents) continue;
             if (f[i].revents & (POLLERR|POLLNVAL|POLLHUP)) goto failed;
@@ -297,15 +336,19 @@ void *packet_loop(void *arg) {
                 if (i==1) { forward(m->tun,packet,n); continue; }
                 struct datagram d={.ip=packet,.len=n};
                 if (packet[0]>>4!=6 && !collect_ipv4(cache,&d,i==2)) continue;
-                if (!i) outbound(m,table,&d);
-                else inbound(m,table,&d);
+                if (!i) {
+                    enum burst_action action=outbound(m,table,&d);
+                    if (action==BURST_STOP) goto stopped;
+                    if (action==BURST_END) break;
+                } else inbound(m,table,&d);
             }
         }
     }
 failed:
-    fragments_free(cache);
-    free(table);
     atomic_store(&m->failed,1);
     wake_router(m->stop);
+stopped:
+    fragments_free(cache);
+    free(table);
     return NULL;
 }

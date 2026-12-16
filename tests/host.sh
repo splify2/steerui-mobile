@@ -24,6 +24,7 @@ timeout 15s java -ea -Xcheck:jni -Djava.library.path="$out" -cp "$out" Idle "$ou
 timeout 30s java -ea -Xcheck:jni -Djava.library.path="$out" -cp "$out" XSteer "$out"
 timeout 30s java -ea -Xcheck:jni -Djava.library.path="$out" -cp "$out" XSteer "$out" stop
 timeout 30s java -ea -Xcheck:jni -Djava.library.path="$out" -cp "$out" XSteer "$out" legacy
+timeout 30s java -ea -Xcheck:jni -Djava.library.path="$out" -cp "$out" XSteer "$out" legacy-refuse
 for mode in awg wireguard refuse; do
     timeout 20s java -ea -Xcheck:jni -Djava.library.path="$out" -cp "$out" Amnezia "$out" "$mode"
 done

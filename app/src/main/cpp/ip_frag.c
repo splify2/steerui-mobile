@@ -1,12 +1,14 @@
 #include "ip_frag.h"
 #include "monotime.h"
 #include <errno.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #define SLOTS 16
 #define PIECES 128
+#define PROXY_WAIT_MS 5
 struct piece {
     uint16_t start, size;
     uint8_t header[60];
@@ -93,17 +95,50 @@ drop:
     return 0;
 }
 
-static int packet_write(int fd, const uint8_t *p, size_t n) {
-    ssize_t len;
-    do len=write(fd,p,n); while (len<0 && errno==EINTR);
-    return len==(ssize_t)n;
+static enum datagram_result packet_write(int fd, const uint8_t *p, size_t n, struct proxy_send *proxy) {
+    int ready=0;
+    for (;;) {
+        if (proxy) {
+            // state() can change the path while poll is asleep.
+            proxy->limit=atomic_load(proxy->mtu);
+            if (proxy->limit<=0) return DG_DOWN;
+            if (n>(size_t)proxy->limit) return DG_SIZE;
+        }
+        ssize_t len;
+        do len=write(fd,p,n); while (len<0 && errno==EINTR);
+        if (len>=0) return len==(ssize_t)n ? DG_SENT : DG_ERROR;
+        if (!proxy || (errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=ENOBUFS)) return DG_ERROR;
+
+        // A writable socket can still report ENOBUFS. Don't spin on it.
+        if (ready) return DG_QUEUE;
+        int64_t now=steer_mono_ms();
+        if (!now) return DG_ERROR;
+        if (!proxy->deadline) proxy->deadline=now+PROXY_WAIT_MS;
+        if (now>=proxy->deadline) return DG_QUEUE;
+        struct pollfd f[]={{fd,POLLOUT,0},{proxy->stop,POLLIN,0}};
+        // AF_UNIX can have room for one more packet before POLLOUT fires.
+        // Retry on a short timeout too, always just the current fragment.
+        ready=poll(f,2,1);
+        if (ready<0) {
+            if (errno!=EINTR) return DG_ERROR;
+            ready=0;
+            continue;
+        }
+        if (f[1].revents) return DG_STOP; // shared eventfd, never consume it
+        if (f[0].revents & (POLLERR|POLLHUP|POLLNVAL)) return DG_ERROR;
+    }
 }
 
-int send_datagram_fd(int fd, const struct datagram *d, size_t mtu) {
+enum datagram_result send_datagram_fd(int fd, const struct datagram *d, struct proxy_send *proxy) {
     const struct fragments *f=d->parts;
-    if (!f) return d->len<=mtu && packet_write(fd,d->ip,d->len);
-    for (unsigned i=0;i<f->count;i++)
-        if (header(f->part[i].header)+f->part[i].size>mtu) return 0;
+    if (!f) return packet_write(fd,d->ip,d->len,proxy);
+    if (proxy) {
+        // Check every original fragment before sending the first one.
+        proxy->limit=atomic_load(proxy->mtu);
+        if (proxy->limit<=0) return DG_DOWN;
+        for (unsigned i=0;i<f->count;i++)
+            if (header(f->part[i].header)+f->part[i].size>(size_t)proxy->limit) return DG_SIZE;
+    }
     for (unsigned i=0;i<f->count;i++) {
         const struct piece *part=f->part+i;
         uint8_t packet[65535];
@@ -112,7 +147,8 @@ int send_datagram_fd(int fd, const struct datagram *d, size_t mtu) {
         memcpy(packet+12,d->ip+12,8); // DNS NAT applies to every fragment
         checksum(packet);
         memcpy(packet+hl,f->data+60+part->start,part->size);
-        if (!packet_write(fd,packet,hl+part->size)) return 0;
+        enum datagram_result result=packet_write(fd,packet,hl+part->size,proxy);
+        if (result!=DG_SENT) return result;
     }
-    return 1;
+    return DG_SENT;
 }

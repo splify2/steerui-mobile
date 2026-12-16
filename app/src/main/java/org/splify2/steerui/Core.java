@@ -14,6 +14,7 @@ public final class Core {
     public static native void networkChanged();
     public static native void traceContext(boolean enabled, int network, boolean screen);
     public static native byte[] traceRead();
+    /** Running, uploaded, downloaded, blocked, then rule, down, queue, size, other. */
     public static native long[] stats();
 
     // All profile buffers contain secrets. Never use them as a node URL or IPC payload.
