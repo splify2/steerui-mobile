@@ -1,14 +1,16 @@
 #include "ip_frag.h"
 #include "monotime.h"
 #include <errno.h>
-#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #define SLOTS 16
 #define PIECES 128
-#define PROXY_WAIT_MS 5
+// A deferred packet older than this is useless to TCP and stale for DNS.
+#define QUEUE_AGE_MS 200
+#define QUEUE_PACKETS 1024
+#define QUEUE_BYTES (1u<<20)
 struct piece {
     uint16_t start, size;
     uint8_t header[60];
@@ -95,38 +97,76 @@ drop:
     return 0;
 }
 
-static enum datagram_result packet_write(int fd, const uint8_t *p, size_t n, struct proxy_send *proxy) {
-    int ready=0;
-    for (;;) {
-        if (proxy) {
-            // state() can change the path while poll is asleep.
-            proxy->limit=atomic_load(proxy->mtu);
-            if (proxy->limit<=0) return DG_DOWN;
-            if (n>(size_t)proxy->limit) return DG_SIZE;
-        }
-        ssize_t len;
-        do len=write(fd,p,n); while (len<0 && errno==EINTR);
-        if (len>=0) return len==(ssize_t)n ? DG_SENT : DG_ERROR;
-        if (!proxy || (errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=ENOBUFS)) return DG_ERROR;
+struct queued {
+    struct queued *next;
+    int64_t at;
+    size_t n;
+    uint8_t data[];
+};
+struct out_queue {
+    struct queued *head, *tail;
+    size_t count, bytes;
+};
 
-        // A writable socket can still report ENOBUFS. Don't spin on it.
-        if (ready) return DG_QUEUE;
-        int64_t now=steer_mono_ms();
-        if (!now) return DG_ERROR;
-        if (!proxy->deadline) proxy->deadline=now+PROXY_WAIT_MS;
-        if (now>=proxy->deadline) return DG_QUEUE;
-        struct pollfd f[]={{fd,POLLOUT,0},{proxy->stop,POLLIN,0}};
-        // AF_UNIX can have room for one more packet before POLLOUT fires.
-        // Retry on a short timeout too, always just the current fragment.
-        ready=poll(f,2,1);
-        if (ready<0) {
-            if (errno!=EINTR) return DG_ERROR;
-            ready=0;
-            continue;
-        }
-        if (f[1].revents) return DG_STOP; // shared eventfd, never consume it
-        if (f[0].revents & (POLLERR|POLLHUP|POLLNVAL)) return DG_ERROR;
+struct out_queue *out_queue_new(void) { return calloc(1,sizeof(struct out_queue)); }
+size_t out_queue_len(const struct out_queue *q) { return q->count; }
+
+static void pop(struct out_queue *q) {
+    struct queued *e=q->head;
+    q->head=e->next;
+    if (!q->head) q->tail=NULL;
+    q->count--;
+    q->bytes-=e->n;
+    free(e);
+}
+void out_queue_clear(struct out_queue *q) { while (q && q->head) pop(q); }
+void out_queue_free(struct out_queue *q) { out_queue_clear(q); free(q); }
+
+long out_queue_flush(struct out_queue *q, int fd, int64_t now) {
+    long dropped=0;
+    while (q->head) {
+        struct queued *e=q->head;
+        if (now-e->at>QUEUE_AGE_MS) { pop(q); dropped++; continue; }
+        ssize_t len;
+        do len=write(fd,e->data,e->n); while (len<0 && errno==EINTR);
+        if (len<0 && (errno==EAGAIN || errno==EWOULDBLOCK || errno==ENOBUFS)) break;
+        if (len<0 && errno!=EMSGSIZE) return -1;
+        if (len<0) dropped++;
+        pop(q);
     }
+    return dropped;
+}
+
+static enum datagram_result enqueue(struct out_queue *q, const uint8_t *p, size_t n) {
+    if (q->count>=QUEUE_PACKETS || q->bytes+n>QUEUE_BYTES) return DG_QUEUE;
+    struct queued *e=malloc(sizeof *e+n);
+    if (!e) return DG_QUEUE;
+    e->next=NULL;
+    e->at=steer_mono_ms();
+    e->n=n;
+    memcpy(e->data,p,n);
+    if (q->tail) q->tail->next=e; else q->head=e;
+    q->tail=e;
+    q->count++;
+    q->bytes+=n;
+    return DG_SENT;
+}
+
+static enum datagram_result packet_write(int fd, const uint8_t *p, size_t n, struct proxy_send *proxy) {
+    if (proxy) {
+        proxy->limit=atomic_load(proxy->mtu);
+        if (proxy->limit<=0) return DG_DOWN;
+        if (n>(size_t)proxy->limit) return DG_SIZE;
+        // Never overtake packets that are already waiting.
+        if (proxy->queue && proxy->queue->head) return enqueue(proxy->queue,p,n);
+    }
+    ssize_t len;
+    do len=write(fd,p,n); while (len<0 && errno==EINTR);
+    if (len>=0) return len==(ssize_t)n ? DG_SENT : DG_ERROR;
+    if (proxy && proxy->queue && (errno==EAGAIN || errno==EWOULDBLOCK || errno==ENOBUFS))
+        return enqueue(proxy->queue,p,n);
+    if (proxy && (errno==EAGAIN || errno==EWOULDBLOCK || errno==ENOBUFS)) return DG_QUEUE;
+    return DG_ERROR;
 }
 
 enum datagram_result send_datagram_fd(int fd, const struct datagram *d, struct proxy_send *proxy) {

@@ -27,6 +27,8 @@ static int forward(int fd, const uint8_t *p, size_t n) {
     return len == (ssize_t)n;
 }
 
+// Deferred packets to the core before TUN reads pause.
+#define OUT_HIGH 256
 #define BUCKETS 4096
 #define WAYS 8
 struct route {
@@ -180,9 +182,9 @@ int awg_dns_allowed(struct packet_router *m) {
     return 0;
 }
 
-enum burst_action { BURST_NEXT, BURST_END, BURST_STOP };
+enum burst_action { BURST_NEXT, BURST_END };
 
-static enum burst_action outbound(struct packet_router *m, struct route *table, struct datagram *d) {
+static enum burst_action outbound(struct packet_router *m, struct route *table, struct out_queue *queue, struct datagram *d) {
     struct flow_key k = {0};
     size_t off;
     if (!parse(d,&k,&off)) return BURST_NEXT;
@@ -223,7 +225,7 @@ static enum burst_action outbound(struct packet_router *m, struct route *table, 
         // the configured resolver, keeping the original address for replies.
         forward(m->direct,p,d->len);
     } else if (act == PROXY) {
-        struct proxy_send proxy={.stop=m->stop,.mtu=&m->mtu};
+        struct proxy_send proxy={.mtu=&m->mtu,.queue=queue};
         switch (send_datagram_fd(m->proxy,d,&proxy)) {
         case DG_SENT:
             atomic_fetch_add(&uploaded,d->len-off);
@@ -239,10 +241,9 @@ static enum burst_action outbound(struct packet_router *m, struct route *table, 
             frag_needed(m,d,proxy.limit);
             break;
         case DG_ERROR: count_blocked(BLOCKED_OTHER); break;
-        case DG_STOP: return BURST_STOP;
         }
-        // Don't stack 32 waits before servicing the other descriptors.
-        if (proxy.deadline) return BURST_END;
+        // Stop reading TUN once the core lags; its replies keep flowing.
+        if (out_queue_len(queue)>=OUT_HIGH) return BURST_END;
     } else if (k.proto==6 || k.proto==17) reject(m->tun,&orig,p,d->len,off);
     else count_blocked(BLOCKED_RULE);
     return BURST_NEXT;
@@ -319,15 +320,32 @@ void *packet_loop(void *arg) {
     struct route *table = calloc(BUCKETS*WAYS, sizeof *table);
     uint8_t packet[65536];
     struct fragment_cache *cache=fragments_new();
-    while (table && cache) {
-        int rc = poll(f,4,-1);
+    struct out_queue *queue=out_queue_new();
+    while (table && cache && queue) {
+        // Outbound backpressure never blocks this thread: the core's replies
+        // (downloads) are read on every pass, while TUN waits until the
+        // queue to the core drains below the high mark.
+        size_t waiting=out_queue_len(queue);
+        f[0].events = waiting>=OUT_HIGH ? 0 : POLLIN;
+        f[2].events = POLLIN | (waiting ? POLLOUT : 0);
+        int rc = poll(f,4,waiting ? 50 : -1);
         if (rc < 0 && errno == EINTR) continue;
         if (rc < 0) break;
         if (f[3].revents) goto stopped;
+        if (waiting) {
+            long lost=out_queue_flush(queue,m->proxy,steer_mono_ms());
+            if (lost<0) goto failed;
+            while (lost-- > 0) count_blocked(BLOCKED_QUEUE);
+        }
+        if (atomic_load(&m->mtu)<=0 && out_queue_len(queue)) {
+            for (size_t n=out_queue_len(queue); n; --n) count_blocked(BLOCKED_DOWN);
+            out_queue_clear(queue);
+        }
         for (int i=0; i<3; ++i) {
-            if (!f[i].revents) continue;
+            if (!(f[i].revents & (f[i].events|POLLERR|POLLNVAL|POLLHUP))) continue;
             if (f[i].revents & (POLLERR|POLLNVAL|POLLHUP)) goto failed;
-            int budget = i==0 ? burst : i==2 ? 32 : 1;
+            if (!(f[i].revents & POLLIN)) continue;
+            int budget = i==0 ? burst : i==2 ? 64 : 1;
             for (int j=0; j<budget; ++j) {
                 ssize_t n;
                 do n=read(f[i].fd,packet,sizeof packet); while (n<0 && errno==EINTR);
@@ -337,9 +355,7 @@ void *packet_loop(void *arg) {
                 struct datagram d={.ip=packet,.len=n};
                 if (packet[0]>>4!=6 && !collect_ipv4(cache,&d,i==2)) continue;
                 if (!i) {
-                    enum burst_action action=outbound(m,table,&d);
-                    if (action==BURST_STOP) goto stopped;
-                    if (action==BURST_END) break;
+                    if (outbound(m,table,queue,&d)==BURST_END) break;
                 } else inbound(m,table,&d);
             }
         }
@@ -348,6 +364,7 @@ failed:
     atomic_store(&m->failed,1);
     wake_router(m->stop);
 stopped:
+    out_queue_free(queue);
     fragments_free(cache);
     free(table);
     return NULL;

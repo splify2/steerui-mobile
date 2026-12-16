@@ -278,7 +278,6 @@ static void path_mtu(int tun,int peer,struct packet_router *r) {
 }
 
 // Only ip_frag.c uses this hook. EAGAIN and poll are real.
-// Avoid racing a reader thread against a 5 ms deadline on a loaded host.
 static atomic_int drain_peer=-1, signal_stop=-1, write_error;
 ssize_t xs_test_write(int fd,const void *buf,size_t n) {
     int error=atomic_exchange(&write_error,0);
@@ -339,22 +338,39 @@ static void backpressure(int tun,int direct,int peer,struct packet_router *r) {
     assert(atomic_load(&blocked_by[BLOCKED_OTHER])==1);
 
     fill_queue(r->proxy);
-    // Two bursts in the reverse direction while the core isn't reading.
+    // The core stops reading: our packet waits in order, and its replies
+    // still reach TUN at once.
     uint8_t inbound[32];
     memcpy(inbound,ip,32);
     memcpy(inbound+12,ip+16,4);
     memcpy(inbound+16,ip+12,4);
     assert(write(tun,ip,32)==32);
+    direct_barrier(tun,direct);
     for (int i=0;i<64;i++) {
         inbound[31]=i;
         assert(write(peer,inbound,32)==32);
     }
-    direct_barrier(tun,direct);
     for (int i=0;i<64;i++) assert(packet(tun,buf)==32 && buf[31]==i);
-    assert(atomic_load(&blocked_by[BLOCKED_QUEUE])==1 && atomic_load(&uploaded)==before+24);
-    // Stopping during a wait must neither count a drop nor drain the shared eventfd.
+    assert(!atomic_load(&blocked_by[BLOCKED_QUEUE]) && atomic_load(&uploaded)==before+36);
+    // After 200 ms it is dropped and counted once.
+    usleep(300000);
+    direct_barrier(tun,direct);
+    assert(atomic_load(&blocked_by[BLOCKED_QUEUE])==1);
+    uint8_t pad[1600];
+    while (read(peer,pad,sizeof pad)>0) assert(pad[0]==0);
+    assert(errno==EAGAIN);
+    // A packet queued behind a full socket goes out once the core reads.
+    fill_queue(r->proxy);
+    ip[31]=7;
+    assert(write(tun,ip,32)==32);
+    direct_barrier(tun,direct);
+    while (read(peer,pad,sizeof pad)==512) assert(pad[0]==0);
+    assert(packet(peer,buf)==32 && buf[31]==7);
+    ip[31]=0;
+    // Stopping with a queued packet must neither count a drop nor drain the shared eventfd.
+    fill_queue(r->proxy);
     atomic_store(&signal_stop,r->stop);
-    for (int i=0;i<32;i++) assert(write(tun,ip,32)==32);
+    assert(write(tun,ip,32)==32);
 }
 
 static void split(int fd,const uint8_t *ip,size_t len,int boundary) {
@@ -507,7 +523,6 @@ JNIEXPORT void JNICALL Java_XSteer_routes(JNIEnv *env,jclass cls) {
     uint64_t event;
     assert(!r.failed && read(r.stop,&event,sizeof event)==8 && event==1);
     assert(atomic_load(&blocked)==11 && atomic_load(&blocked_by[BLOCKED_QUEUE])==1);
-    assert(read(t[0],buf,sizeof buf)==32); // stopped before draining the burst
     for (int i=0;i<2;++i) { close(d[i]); close(x[i]); close(t[i]); }
     close(r.stop);
 }
