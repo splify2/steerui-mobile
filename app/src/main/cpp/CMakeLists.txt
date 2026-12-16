@@ -128,7 +128,7 @@ if(STEER_HOST_TESTS AND NOT ANDROID)
     target_sources(steerui PRIVATE "${STEER}/../tests/xs_fixture.c" "${STEER}/../tests/awg_fixture.c")
     set_source_files_properties("${STEER}/src/proto/awg/awgfd.c" PROPERTIES
         COMPILE_OPTIONS "-include;${STEER}/../tests/awg_sockets.h")
-    foreach(callback clock_gettime http_get_prepared socket connect xs_quic_profile xs_tcp_profile xs_session_start xs_session_stop
+    foreach(callback clock_gettime http_get_prepared socket connect xs_quic_profile xs_quic_dial xs_tcp_profile xs_session_start xs_session_stop
                      xs_session_send xs_session_recv xp_dial xp_probe)
         target_link_options(steerui PRIVATE "-Wl,--wrap=${callback}")
     endforeach()

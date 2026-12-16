@@ -98,6 +98,10 @@ int __wrap_xs_quic_profile(const struct xs_conf *c, struct qc_cfg *q, int *dg) {
     atomic_fetch_add(&quic,1);
     return -1;
 }
+// Steer 2.7.1 also dials a selected path directly, with a timeout.
+int __wrap_xs_quic_dial(const struct xs_conf *c, struct qc_cfg *q, int *dg, unsigned timeout_ms) {
+    return __wrap_xs_quic_profile(c,q,dg);
+}
 JNIEXPORT jint JNICALL Java_XSteer_quicAttempts(JNIEnv *env,jclass cls) {
     return atomic_load(&quic);
 }
@@ -108,6 +112,8 @@ int __wrap_xs_session_start(struct xs_session *s,int fd,const struct xs_conf *c,
     uint8_t pub[32];
     assert(!server && mask==XS_LINK && mode==1);
     assert(!xc_x25519_public(sec->priv,pub) && !memcmp(device,pub,32));
+    // xs_service_client uses the negotiated mode to select enrollment.
+    s->channel.mode=mode;
     return 0;
 }
 void __wrap_xs_session_stop(struct xs_session *s) {}

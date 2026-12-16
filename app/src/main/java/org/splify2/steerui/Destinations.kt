@@ -64,12 +64,6 @@ internal data class Destination(
     }
 }
 
-internal fun validUrl(input: String, httpsOnly: Boolean = false) = runCatching {
-    val url = URL(input)
-    (url.protocol == "https" || !httpsOnly && url.protocol == "http") &&
-        url.host.isNotEmpty() && input.none(Char::isWhitespace) && input.length <= 4096
-}.getOrDefault(false)
-
 internal fun manualContent(text: String): ListContent {
     val parsed = ListParser.parse(text)
     return ListContent(parsed.lines, text.toByteArray().size, System.currentTimeMillis(), parsed.skipped, text)

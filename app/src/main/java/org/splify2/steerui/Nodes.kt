@@ -4,14 +4,20 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.net.URL
 
 @Composable
 internal fun Nodes(m: MobileModel, importFile: () -> Unit) {
     val c = m.config
-    var adding by remember { mutableStateOf(false) }
+    var adding by rememberSaveable { mutableStateOf(false) }
     var removing by remember { mutableStateOf<Node?>(null) }
     var unsubscribe by remember { mutableStateOf<String?>(null) }
     var query by remember { mutableStateOf("") }
@@ -43,7 +49,7 @@ internal fun Nodes(m: MobileModel, importFile: () -> Unit) {
         if (c.nodes.isEmpty()) item {
             Card {
                 Heading("Добавьте первый узел")
-                Hint("Вставьте ссылки, укажите URL подписки или откройте файл .conf")
+                Hint("Сканируйте QR-код, вставьте ссылки, укажите URL подписки или откройте файл .conf")
                 Hint("AmneziaVPN · AmneziaWG · WireGuard")
                 Hint("xsteer 1 и 2 · VLESS · Hysteria2 · Trojan · Shadowsocks · VMess · SOCKS5")
             }
@@ -111,42 +117,129 @@ internal fun Nodes(m: MobileModel, importFile: () -> Unit) {
     }
 }
 
+private const val SINGLE_QR = "Многочастные QR-коды AmneziaVPN не поддерживаются. Используйте полный экспорт или файл .conf"
+
+private fun describeImport(input: String) = previewImport(input, links = { text ->
+    val nodes = importNodes(text, "")
+    when (nodes.size) {
+        0 -> null
+        1 -> nodes.single().let { it.protocol.uppercase() + " · " + it.address }
+        else -> "Узлов · " + nodes.size + " · " + nodes.map { it.protocol.uppercase() }.distinct().joinToString()
+    }
+}, amnezia = { text ->
+    readAmneziaProfiles(text.toByteArray()) { outputs ->
+        val protocols = (outputs.indices step 2).map { outputs[it].decodeToString().uppercase() }
+        "Профили · " + protocols.size + " · " + protocols.distinct().joinToString()
+    }
+})
+
 @Composable
 private fun ImportDialog(dismiss: () -> Unit, model: MobileModel, importFile: () -> Unit) {
+    val scope = rememberCoroutineScope()
     var value by remember { mutableStateOf("") }
     var mode by remember { mutableStateOf("links") }
     var pin by remember { mutableStateOf("") }
     var alias by remember { mutableStateOf("") }
-    val byUrl = mode == "url"
+    var preview by remember { mutableStateOf<ImportPreview?>(null) }
+    var reading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+
+    fun receive(qr: (() -> QrCode?)? = null) {
+        if (reading) return
+        val clip = if (qr == null) model.clipboardText() else null
+        reading = true
+        error = ""
+        scope.launch {
+            try {
+                val code = if (qr != null) withContext(Dispatchers.IO) { qr() } else null
+                val text = (code?.text ?: clip)?.trim()
+                if (text.isNullOrEmpty()) {
+                    error = when {
+                        qr == null -> "В буфере обмена нет текста"
+                        code == null -> "На изображении не найден QR-код. Попробуйте другой снимок"
+                        code.text == null -> SINGLE_QR
+                        else -> "В QR-коде нет текста"
+                    }
+                    return@launch
+                }
+                val result = withContext(Dispatchers.Default) { describeImport(text) }
+                if (result == null) {
+                    error = "Подходящих ссылок или профилей нет." + if (qr != null) " $SINGLE_QR" else ""
+                    return@launch
+                }
+                value = text
+                preview = result
+                mode = when (result.route) {
+                    ImportRoute.XSteer -> "xs"
+                    ImportRoute.Subscription -> "url"
+                    else -> "links"
+                }
+                pin = ""
+                alias = ""
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AmneziaFailure) {
+                error = e.reason + if (qr != null) ". $SINGLE_QR" else ""
+            } catch (_: Exception) {
+                error = if (qr != null) "Не удалось прочитать изображение или QR-код"
+                    else "Проверьте содержимое и размер данных в буфере"
+            } finally { reading = false }
+        }
+    }
+
     val input = value.trim()
-    val xs = !byUrl && (mode == "xs" || input.startsWith("xs2://") || input.startsWith("xs://"))
+    val route = preview?.route ?: when {
+        mode == "url" -> ImportRoute.Subscription
+        mode == "xs" || input.isInvitation() -> ImportRoute.XSteer
+        input.isAmnezia() -> ImportRoute.Amnezia
+        else -> ImportRoute.Links
+    }
+    val xs = route == ImportRoute.XSteer
     val legacy = input.startsWith("xs://")
-    val amnezia = mode == "links" && input.isAmnezia()
+    val byUrl = route == ImportRoute.Subscription
+    val amnezia = route == ImportRoute.Amnezia
     val valid = when {
-        xs -> (legacy || input.startsWith("xs2://2/")) && input.length <= 174856 &&
-            '\n' !in input && '\r' !in input && (legacy || pin.toByteArray().size <= 128)
+        xs -> input.validInvitation() && (legacy || pin.toByteArray().size <= 128)
         byUrl -> validUrl(input)
         else -> input.isNotEmpty()
     }
-    Sheet("Импорт узлов", dismiss, "Добавить", enabled = valid, secure = true, save = {
-        when {
-            xs -> model.xs.add(input, if (legacy) "" else pin, alias)
-            amnezia -> model.importAmnezia(alias) { input.toByteArray() }
-            else -> model.importLinks(input, if (byUrl) input else "")
+    Sheet("Импорт узлов", dismiss, "Добавить", enabled = valid && !reading && error.isEmpty(),
+        secure = true, save = {
+            when (route) {
+                ImportRoute.XSteer -> model.xs.add(input, if (legacy) "" else pin, alias)
+                ImportRoute.Amnezia -> model.importAmnezia(alias) { input.toByteArray() }
+                ImportRoute.Subscription -> model.importLinks("", input)
+                ImportRoute.Links -> model.importLinks(input, "")
+            }
+            dismiss()
+        }) {
+        if (reading) {
+            Hint("Проверяем данные…")
+            return@Sheet
         }
-        dismiss()
-    }) {
-        SegmentedControl(mapOf("links" to "Ссылки", "xs" to "xsteer", "url" to "Подписка"), mode) {
-            if (byUrl || it == "url") value = ""
-            mode = it
-            pin = ""
+        val description = preview
+        if (description == null) {
+            SegmentedControl(mapOf("links" to "Ссылки", "xs" to "xsteer", "url" to "Подписка"), mode) {
+                if (byUrl || it == "url") value = ""
+                mode = it
+                pin = ""
+                error = ""
+            }
+            Field(when {
+                xs -> "Приглашение xs2://2/ или xs://"
+                byUrl -> "URL подписки"
+                amnezia -> "Экспорт AmneziaVPN или конфигурация .conf"
+                else -> "Ссылки, vpn:// или текст .conf"
+            }, value, lines = if (byUrl || xs) 1 else 6, mono = true, password = xs || amnezia) {
+                value = it
+                error = ""
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Heading(description.summary, Modifier.weight(1f))
+                IconButton(R.drawable.an_pencil, "Изменить данные") { preview = null }
+            }
         }
-        Field(when {
-            xs -> "Приглашение xs2://2/ или xs://"
-            byUrl -> "URL подписки"
-            amnezia -> "Экспорт AmneziaVPN или конфигурация .conf"
-            else -> "Ссылки, vpn:// или текст .conf"
-        }, value, lines = if (byUrl || xs) 1 else 6, mono = true, password = xs || amnezia) { value = it }
         if (xs) {
             if (!legacy) Field("PIN, если выдан", pin, password = true,
                 error = pin.toByteArray().size > 128) { pin = it }
@@ -155,26 +248,25 @@ private fun ImportDialog(dismiss: () -> Unit, model: MobileModel, importFile: ()
         } else if (byUrl) {
             if (input.startsWith("http://", true))
                 Label("HTTP передаёт ссылки без шифрования", ink = colors.dangerInk)
-            Hint("Текст или Base64. Данные хранятся на устройстве")
-        } else {
-            if (amnezia) Field("Название профиля", alias) { alias = it.take(48) }
-            else Hint("По одной ссылке на строку или список в Base64")
+            Hint("Загрузим список после нажатия «Добавить»")
+        } else if (amnezia) {
+            Field("Название профиля", alias) { alias = it.take(48) }
+            Hint("Профили зашифруем на устройстве")
+        } else if (description == null) {
+            Hint("По одной ссылке на строку или список в Base64")
+        }
+        if (description == null) {
             Divider()
-            Heading("AmneziaVPN и WireGuard")
-            Hint("Вставьте один клиентский экспорт vpn:// или откройте .conf. Профили зашифруем на устройстве")
             Row(horizontalArrangement = Arrangement.spacedBy(An.inline)) {
-                Button("Из буфера", Modifier.weight(1f), Tone.Secondary) {
-                    val clip = model.clipboardText()
-                    if (clip.isNullOrBlank()) {
-                        dismiss()
-                        model.notice("В буфере обмена нет текста")
-                    } else value = clip
-                }
-                Button("Из файла", Modifier.weight(1f), Tone.Secondary) {
+                Button("Из буфера", Modifier.weight(1f), Tone.Secondary) { receive() }
+                if (!xs && !byUrl) Button("Из файла", Modifier.weight(1f), Tone.Secondary) {
                     dismiss()
                     importFile()
                 }
             }
+            QrActions(read = { receive(it) }, error = { error = it })
+            if (error.isNotEmpty()) Label(error, style = type.small, ink = colors.dangerInk)
+            if (!xs && !byUrl) Hint("Из файла можно открыть экспорт AmneziaVPN или .conf для AmneziaWG и WireGuard")
         }
     }
 }
