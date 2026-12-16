@@ -1,0 +1,81 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Существующий тег, например v0.9.1'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Версия совпадает с тегом
+        run: |
+          name=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts)
+          test "v$name" = "$TAG" || { echo "versionName $name, тег $TAG"; exit 1; }
+          echo "VERSION=$name" >> "$GITHUB_ENV"
+
+      - name: Android SDK, NDK и CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1" >/dev/null
+
+      - name: Тесты
+        run: ./gradlew --no-daemon -q :app:testDebugUnitTest
+
+      - name: Сборка и подпись
+        env:
+          KEYSTORE_B64: ${{ secrets.STEERUI_KEYSTORE_B64 }}
+          STEERUI_KEYSTORE_PASSWORD: ${{ secrets.STEERUI_KEYSTORE_PASSWORD }}
+          STEERUI_KEY_ALIAS: ${{ secrets.STEERUI_KEY_ALIAS }}
+        run: |
+          test -n "$KEYSTORE_B64" || { echo "нет секрета STEERUI_KEYSTORE_B64"; exit 1; }
+          export STEERUI_KEYSTORE="$RUNNER_TEMP/release.jks"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$STEERUI_KEYSTORE"
+          VARIANT=release GRADLE=./gradlew JOBS=4 bash docker/build.sh
+          rm -f "$STEERUI_KEYSTORE"
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/steerui-mobile-$VERSION.apk"
+          cd dist && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Отпечаток подписи
+        run: |
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "dist/steerui-mobile-$VERSION.apk" \
+            | grep 'SHA-256' | tee dist/cert.txt
+
+      - name: Релиз
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cert=$(sed 's/.*: //' dist/cert.txt)
+          {
+            echo "SteerUI Mobile $VERSION на Steer $(cat steer/VERSION)."
+            echo
+            echo "Android 10 и новее (arm64-v8a, x86_64)."
+            echo
+            echo "Сертификат подписи SHA-256: \`$cert\`"
+          } > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.apk dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/*.apk dist/SHA256SUMS.txt --title "SteerUI Mobile $VERSION" --notes-file notes.md
+          fi

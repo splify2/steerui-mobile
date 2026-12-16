@@ -32,6 +32,19 @@ android {
             version = "3.22.1"
         }
     }
+    // Release signing comes from CI secrets only; the keystore is never committed.
+    val keystore = System.getenv("STEERUI_KEYSTORE")
+    if (keystore != null) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(keystore)
+                storePassword = System.getenv("STEERUI_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("STEERUI_KEY_ALIAS") ?: "steerui"
+                keyPassword = System.getenv("STEERUI_KEYSTORE_PASSWORD")
+            }
+        }
+        buildTypes.getByName("release").signingConfig = signingConfigs.getByName("release")
+    }
     buildFeatures {
         compose = true
         buildConfig = true

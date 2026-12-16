@@ -2,7 +2,9 @@
 
 Экспериментальный Android-клиент Steer для работы без root. Приложение само создаёт TUN через VpnService. Соединение с роутером или LuCI не требуется.
 
-**SteerUI Mobile 0.9.0** · Steer 2.7.1 (`1510164a`) · net1 1.17.0. Прошли [хостовые тесты](tests/host-output.txt). Нативные библиотеки собраны для Linux и Android arm64-v8a и x86_64. Сборку APK, интерфейс, Android Keystore и VPN с реальными xnode и пирами AWG/WireGuard ещё нужно проверить на устройстве.
+**SteerUI Mobile 0.9.1** · Steer 2.7.1 (`1510164a`) · net1 1.17.0. Прошли [хостовые тесты](tests/host-output.txt). Нативные библиотеки собраны для Linux и Android arm64-v8a и x86_64.
+
+Готовые APK лежат в [Releases](https://github.com/splify2/steerui-mobile/releases). Нужен Android 10 или новее. Рядом с APK лежит `SHA256SUMS.txt`, а в описании релиза указан отпечаток сертификата подписи.
 
 ## Сборка Android
 
@@ -32,6 +34,10 @@ docker run --rm -v "$PWD:/project" -w /project \
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb logcat -s Steer
 ```
+
+## Выпуск
+
+Релиз собирает [workflow](.github/workflows/release.yml) по тегу `vX.Y.Z`. Тег должен совпадать с `versionName`. Workflow прогоняет тесты, собирает `VARIANT=release bash docker/build.sh`, подписывает APK и публикует его в GitHub Releases вместе с `SHA256SUMS.txt`. Ключ подписи берётся только из секретов репозитория: `STEERUI_KEYSTORE_B64` (keystore в base64), `STEERUI_KEYSTORE_PASSWORD`, `STEERUI_KEY_ALIAS`. В репозиторий keystore не попадает.
 
 ## Первый запуск
 

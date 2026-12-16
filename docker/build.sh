@@ -32,9 +32,12 @@ for abi in arm64-v8a x86_64; do
     "$tools/cmake" --build "$out/$abi" --parallel "$jobs" --target steerui
     sha256sum "$out/$abi/libsteerui.so"
 done
-gradle --no-daemon --max-workers="$jobs" -PsteerArchives="$cache" \
-    -Pandroid.aapt2FromMavenOverride="$sdk/build-tools/36.0.0/aapt2" :app:assembleDebug
-apk="$PWD/app/build/outputs/apk/debug/app-debug.apk"
+# VARIANT=release needs the STEERUI_KEYSTORE* variables (see .github/workflows/release.yml).
+variant="${VARIANT:-debug}"
+task="assemble${variant^}"
+${GRADLE:-gradle} --no-daemon --max-workers="$jobs" -PsteerArchives="$cache" \
+    -Pandroid.aapt2FromMavenOverride="$sdk/build-tools/36.0.0/aapt2" ":app:$task"
+apk="$PWD/app/build/outputs/apk/$variant/app-$variant.apk"
 "$sdk/build-tools/36.0.0/apksigner" verify "$apk"
 python3 - "$apk" <<'PY'
 import sys, zipfile
