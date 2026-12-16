@@ -9,27 +9,59 @@ import javax.crypto.SecretKey
 
 private const val PROVIDER = "AndroidKeyStore"
 private fun keyStore() = KeyStore.getInstance(PROVIDER).apply { load(null) }
-private val Node.alias get() = if (amnezia) "SteerUI.amnezia.$id" else "SteerUI.xs.$id"
+private fun Node.alias(metadata: Boolean) = when {
+    metadata -> "SteerUI.subscription.$id"
+    amnezia -> "SteerUI.amnezia.$id"
+    else -> "SteerUI.xs.$id"
+}
 
-internal fun Node.vault(context: Context, create: Boolean = false): ProfileStore {
-    require(encrypted)
-    val existing = keyStore().getKey(alias, null) as? SecretKey
-    val secret = if (create) {
-        check(existing == null)
+internal fun Node.vault(context: Context, create: Boolean = false, metadata: Boolean = false): ProfileStore {
+    require(encrypted && (!metadata || subscription))
+    val alias = alias(metadata)
+    // Recovery may be necessary because the old key itself is unreadable.
+    // The profile and subscription document have separate aliases.
+    val existing = if (create && subscription) null else keyStore().getKey(alias, null) as? SecretKey
+    val secret = if (create && existing == null) {
         KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER).run {
             init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
             generateKey()
         }
-    } else checkNotNull(existing)
-    return if (amnezia) ProfileStore.amnezia(context.noBackupFilesDir, id, secret)
-        else ProfileStore(context.noBackupFilesDir, id, secret)
+    } else {
+        check(!create)
+        checkNotNull(existing)
+    }
+    return when {
+        metadata -> ProfileStore.subscription(context.noBackupFilesDir, id, secret)
+        amnezia -> ProfileStore.amnezia(context.noBackupFilesDir, id, secret)
+        else -> ProfileStore(context.noBackupFilesDir, id, secret)
+    }
+}
+
+internal fun Node.readSubscription(context: Context) =
+    vault(context, metadata = true).read().secret(SubscriptionDocument::decode)
+
+internal fun subscriptionProfileIntact(
+    describe: (ByteArray) -> XProfile = ::describeProfile, read: () -> ByteArray
+): Boolean = try {
+    val profile = read().secret(describe)
+    profile.version == 2 && (profile.usable || profile.pending)
+} catch (_: Exception) {
+    false
+}
+
+internal fun Node.eraseProfile(context: Context) {
+    require(encrypted)
+    try { vault(context).delete() } finally { keyStore().deleteEntry(alias(false)) }
 }
 
 internal fun Node.erase(context: Context) {
-    require(encrypted)
-    try { vault(context).delete() } finally { keyStore().deleteEntry(alias) }
+    try { eraseProfile(context) } finally {
+        if (subscription) {
+            try { vault(context, metadata = true).delete() } finally { keyStore().deleteEntry(alias(true)) }
+        }
+    }
 }
 
 internal inline fun <T> ByteArray.secret(block: (ByteArray) -> T): T =

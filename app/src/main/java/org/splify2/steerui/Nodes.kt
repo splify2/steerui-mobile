@@ -1,5 +1,8 @@
 package org.splify2.steerui
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -7,6 +10,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -15,7 +19,7 @@ import kotlinx.coroutines.withContext
 import java.net.URL
 
 @Composable
-internal fun Nodes(m: MobileModel, importFile: () -> Unit) {
+internal fun Nodes(m: MobileModel) {
     val c = m.config
     var adding by rememberSaveable { mutableStateOf(false) }
     var removing by remember { mutableStateOf<Node?>(null) }
@@ -67,16 +71,16 @@ internal fun Nodes(m: MobileModel, importFile: () -> Unit) {
             val selected = node.id == c.selected
             if (node.xs) {
                 val status = (if (m.tunnel.active == node.id) "Активен · " else "") +
-                    m.xs.profiles[node.id].status(node)
+                    if (node.subscription) m.subscriptionStatus(node) else m.xs.profiles[node.id].status(node)
                 ListRow(node.title, (if (selected) "Выбран · " else "") + status, selected = selected,
                     click = {
-                        if (m.xs.profiles[node.id]?.usable == true)
+                        if (m.xs.profiles[node.id]?.usable == true && m.subscriptions.allowed(node))
                             m.update(c.copy(selected = node.id), switch = true)
                         m.xs.open(node)
                     }) {
                     IconButton(R.drawable.an_right, "Открыть профиль") { m.xs.open(node) }
                     IconButton(R.drawable.an_trash, "Удалить профиль",
-                        m.available && !m.waiting && !m.saving && m.xs.checking != node.id &&
+                        m.available && !m.waiting && !m.saving && m.xs.checking != node.id && !m.subscriptions.busy(node) &&
                             (!m.tunnel.started || m.tunnel.active.isNotEmpty() && m.tunnel.active != node.id)) {
                         removing = node
                     }
@@ -101,7 +105,7 @@ internal fun Nodes(m: MobileModel, importFile: () -> Unit) {
             }
         }
     }
-    if (adding) ImportDialog({ adding = false }, m, importFile)
+    if (adding) ImportDialog({ adding = false }, m)
     removing?.let { node ->
         ConfirmDelete(node.title, { removing = null }) {
             m.update(c.withNodes(c.nodes - node))
@@ -134,8 +138,9 @@ private fun describeImport(input: String) = previewImport(input, links = { text 
 })
 
 @Composable
-private fun ImportDialog(dismiss: () -> Unit, model: MobileModel, importFile: () -> Unit) {
+private fun ImportDialog(dismiss: () -> Unit, model: MobileModel) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var value by remember { mutableStateOf("") }
     var mode by remember { mutableStateOf("links") }
     var pin by remember { mutableStateOf("") }
@@ -144,15 +149,27 @@ private fun ImportDialog(dismiss: () -> Unit, model: MobileModel, importFile: ()
     var reading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
 
-    fun receive(qr: (() -> QrCode?)? = null) {
+    fun receive(qr: (() -> QrCode?)? = null, file: Uri? = null) {
         if (reading) return
-        val clip = if (qr == null) model.clipboardText() else null
+        val clip = if (qr == null && file == null) model.clipboardText() else null
         reading = true
         error = ""
         scope.launch {
             try {
                 val code = if (qr != null) withContext(Dispatchers.IO) { qr() } else null
-                val text = (code?.text ?: clip)?.trim()
+                val fileText = if (file != null) {
+                    val bytes = withContext(Dispatchers.IO) { context.readAmnezia(file) }
+                    val url = if (bytes.size <= 16384) bytes.decodeToString().removePrefix("\uFEFF").trim() else ""
+                    if (!validUrl(url)) {
+                        // Keep the byte-oriented Amnezia importer for exports and .conf files.
+                        model.importAmnezia { bytes }
+                        dismiss()
+                        return@launch
+                    }
+                    bytes.fill(0)
+                    url
+                } else null
+                val text = (fileText ?: code?.text ?: clip)?.trim()
                 if (text.isNullOrEmpty()) {
                     error = when {
                         qr == null -> "В буфере обмена нет текста"
@@ -171,7 +188,7 @@ private fun ImportDialog(dismiss: () -> Unit, model: MobileModel, importFile: ()
                 preview = result
                 mode = when (result.route) {
                     ImportRoute.XSteer -> "xs"
-                    ImportRoute.Subscription -> "url"
+                    ImportRoute.Subscription, ImportRoute.SteerSubscription -> "url"
                     else -> "links"
                 }
                 pin = ""
@@ -181,14 +198,20 @@ private fun ImportDialog(dismiss: () -> Unit, model: MobileModel, importFile: ()
             } catch (e: AmneziaFailure) {
                 error = e.reason + if (qr != null) ". $SINGLE_QR" else ""
             } catch (_: Exception) {
-                error = if (qr != null) "Не удалось прочитать изображение или QR-код"
+                error = if (file != null) "Не удалось прочитать файл"
+                    else if (qr != null) "Не удалось прочитать изображение или QR-код"
                     else "Проверьте содержимое и размер данных в буфере"
             } finally { reading = false }
         }
     }
 
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) receive(file = uri)
+    }
+
     val input = value.trim()
     val route = preview?.route ?: when {
+        input.isSteerSubscription() -> ImportRoute.SteerSubscription
         mode == "url" -> ImportRoute.Subscription
         mode == "xs" || input.isInvitation() -> ImportRoute.XSteer
         input.isAmnezia() -> ImportRoute.Amnezia
@@ -196,7 +219,8 @@ private fun ImportDialog(dismiss: () -> Unit, model: MobileModel, importFile: ()
     }
     val xs = route == ImportRoute.XSteer
     val legacy = input.startsWith("xs://")
-    val byUrl = route == ImportRoute.Subscription
+    val steer = route == ImportRoute.SteerSubscription
+    val byUrl = route == ImportRoute.Subscription || steer
     val amnezia = route == ImportRoute.Amnezia
     val valid = when {
         xs -> input.validInvitation() && (legacy || pin.toByteArray().size <= 128)
@@ -208,7 +232,7 @@ private fun ImportDialog(dismiss: () -> Unit, model: MobileModel, importFile: ()
             when (route) {
                 ImportRoute.XSteer -> model.xs.add(input, if (legacy) "" else pin, alias)
                 ImportRoute.Amnezia -> model.importAmnezia(alias) { input.toByteArray() }
-                ImportRoute.Subscription -> model.importLinks("", input)
+                ImportRoute.Subscription, ImportRoute.SteerSubscription -> model.importLinks("", input)
                 ImportRoute.Links -> model.importLinks(input, "")
             }
             dismiss()
@@ -230,7 +254,7 @@ private fun ImportDialog(dismiss: () -> Unit, model: MobileModel, importFile: ()
                 byUrl -> "URL подписки"
                 amnezia -> "Экспорт AmneziaVPN или конфигурация .conf"
                 else -> "Ссылки, vpn:// или текст .conf"
-            }, value, lines = if (byUrl || xs) 1 else 6, mono = true, password = xs || amnezia) {
+            }, value, lines = if (byUrl || xs) 1 else 6, mono = true, password = xs || amnezia || byUrl) {
                 value = it
                 error = ""
             }
@@ -245,6 +269,9 @@ private fun ImportDialog(dismiss: () -> Unit, model: MobileModel, importFile: ()
                 error = pin.toByteArray().size > 128) { pin = it }
             Field("Название профиля", alias) { alias = it.take(48) }
             Hint("Одно приглашение. Профиль зашифруем на устройстве")
+        } else if (steer) {
+            if (description == null) Heading("$STEER_SUBSCRIPTION · ${input.maskSubscription()}")
+            Hint("Проверим подписку и зарегистрируем устройство после нажатия «Добавить»")
         } else if (byUrl) {
             if (input.startsWith("http://", true))
                 Label("HTTP передаёт ссылки без шифрования", ink = colors.dangerInk)
@@ -259,14 +286,14 @@ private fun ImportDialog(dismiss: () -> Unit, model: MobileModel, importFile: ()
             Divider()
             Row(horizontalArrangement = Arrangement.spacedBy(An.inline)) {
                 Button("Из буфера", Modifier.weight(1f), Tone.Secondary) { receive() }
-                if (!xs && !byUrl) Button("Из файла", Modifier.weight(1f), Tone.Secondary) {
-                    dismiss()
-                    importFile()
+                if (!xs) Button("Из файла", Modifier.weight(1f), Tone.Secondary) {
+                    runCatching { picker.launch(arrayOf("*/*")) }
+                        .onFailure { error = "Не удалось открыть выбор файла" }
                 }
             }
             QrActions(read = { receive(it) }, error = { error = it })
             if (error.isNotEmpty()) Label(error, style = type.small, ink = colors.dangerInk)
-            if (!xs && !byUrl) Hint("Из файла можно открыть экспорт AmneziaVPN или .conf для AmneziaWG и WireGuard")
+            if (!xs) Hint("Из файла можно открыть ссылку подписки, экспорт AmneziaVPN или .conf")
         }
     }
 }

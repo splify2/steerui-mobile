@@ -32,6 +32,7 @@ internal const val FAILURE = 4
 internal const val REBUILD = 5
 internal const val REFRESH = 6
 internal const val OPTIONS = 7
+internal const val BLOCK_SUBSCRIPTION = 8
 internal const val CONTROL = "org.splify2.steerui.CONTROL"
 private const val DISCONNECT = "org.splify2.steerui.DISCONNECT"
 private const val CHANNEL = "tunnel"
@@ -52,6 +53,7 @@ class TunnelService : VpnService() {
     @Volatile private var store: ProfileStore? = null
     private var generation = 0
     private var terminalError: String? = null
+    private var subscriptionBlocked = false
     private var watching = false
     private val route = DefaultNetwork()
     @Volatile private var trace = false
@@ -113,6 +115,12 @@ class TunnelService : VpnService() {
         when (msg.what) {
             STATUS -> snapshot()
             STOP -> if (started) shutdown()
+            BLOCK_SUBSCRIPTION -> if (started && !stopping && !subscriptionBlocked && terminalError == null &&
+                activeXs?.subscription == true && active == msg.data.getString("id")) {
+                // Stop the path while retaining the TUN, just like a signed revocation.
+                subscriptionBlocked = true
+                Core.xsStop()
+            }
             SWITCH -> if (started && !stopping && terminalError == null) switchNode()
             REBUILD -> if (started && !stopping && terminalError == null) rebuild()
             OPTIONS -> if (started && !stopping) {
@@ -159,7 +167,11 @@ class TunnelService : VpnService() {
             }
             activeXs?.let { node ->
                 val xs = LongArray(29)
-                putStringArray("path", Core.xsStats(xs))
+                val path = Core.xsStats(xs)
+                if (node.subscription && path != null) {
+                    for (i in path.indices) path[i] = path[i].subscriptionLog()
+                }
+                putStringArray("path", path)
                 putLongArray("xs", xs)
                 putInt("generation", generation)
                 putString("transport", node.xsTransport)
@@ -172,7 +184,7 @@ class TunnelService : VpnService() {
     }
 
     private fun record(line: String) {
-        val text = line.take(512)
+        val text = (if (activeXs?.subscription == true) line.subscriptionLog() else line).take(512)
         Log.i("Steer", text)
         synchronized(log) {
             if (log.size == 200) log.removeFirst()
@@ -340,6 +352,13 @@ class TunnelService : VpnService() {
 
     private fun runXs(config: Settings, node: Node) {
         activeXs = node
+        if (node.subscription) {
+            val reason = node.readSubscription(this).state.restriction(BuildConfig.VERSION_NAME)
+            if (reason != null) {
+                main.post { fail(reason) }
+                return
+            }
+        }
         Core.xsFallback(node.onFail == "direct")
         val vault = node.vault(this)
         store = vault
@@ -349,7 +368,7 @@ class TunnelService : VpnService() {
                 main.post { fail("Доступ к xsteer отозван", node.id) }
                 return
             }
-            check(profile.usable)
+            check(profile.usable && (!node.subscription || profile.version == 2))
             profile to node.configure(data)
         }
         val rc = configured.secret {
@@ -358,12 +377,13 @@ class TunnelService : VpnService() {
         }
         if (rc == 3) {
             // Invalidate the old credential even on a storage failure.
-            runCatching { vault.revoke() }.onFailure { runCatching { node.erase(this) } }
+            runCatching { vault.revoke() }.onFailure { runCatching { node.eraseProfile(this) } }
         }
         main.post {
             when {
                 stopping -> finishService()
                 rc == 3 -> fail("Доступ к xsteer отозван", node.id)
+                subscriptionBlocked -> fail("Путь подписки остановлен")
                 rc == 2 -> fail("Проверьте профиль и срок сертификата xsteer")
                 else -> fail("Соединение xsteer прервано")
             }
@@ -392,6 +412,7 @@ class TunnelService : VpnService() {
                     activeAwg != null -> node.id == activeAwg?.id
                     xs == null -> !node.packet && node.withEndpoint(this) { Core.change(it) }
                     node.id != xs.id -> false
+                    node.subscription && node.readSubscription(this).state.restriction(BuildConfig.VERSION_NAME) != null -> false
                     node.xsTransport != xs.xsTransport ->
                         Core.xsReconfigure(node.xsTransport.toByteArray(), node.xsChoice.choiceBytes())
                     node.xsChoice == xs.xsChoice -> true

@@ -13,7 +13,6 @@ import java.net.URL
 import java.security.MessageDigest
 
 internal const val MAX_NODES = 1024
-internal const val MAX_BYTES = 4 * 1024 * 1024
 
 internal fun String.digest() = MessageDigest.getInstance("SHA-256")
     .digest(toByteArray()).joinToString("") { "%02x".format(it) }
@@ -25,7 +24,8 @@ internal data class Node(
     val onFail: String = "drop", val bootstrap: Boolean = false
 ) {
     val id = link.digest()
-    val xs get() = link.startsWith("xs-profile:")
+    val subscription get() = link.startsWith("steer-sub:")
+    val xs get() = subscription || link.startsWith("xs-profile:")
     val amnezia get() = link.startsWith("amnezia-profile:")
     val encrypted get() = xs || amnezia
     val awg get() = amnezia && protocol == "awg"
@@ -191,8 +191,8 @@ internal fun fetch(url: String, list: Boolean = false): ByteArray {
     } finally { connection.disconnect() }
 }
 
-internal fun importNodes(text: String, url: String): List<Node> {
-    val body = if (url.isEmpty()) text.toByteArray() else fetch(url)
+internal fun importNodes(text: String, url: String, downloaded: ByteArray? = null): List<Node> {
+    val body = downloaded ?: if (url.isEmpty()) text.toByteArray() else fetch(url)
     require(body.size <= MAX_BYTES)
     val raw = requireNotNull(Core.subscription(body)).decodeToString()
     val source = if (url.isEmpty()) "" else url.digest()

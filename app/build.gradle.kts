@@ -14,8 +14,8 @@ android {
         applicationId = "org.splify2.steerui"
         minSdk = 29
         targetSdk = 34
-        versionCode = 11
-        versionName = "0.8.3"
+        versionCode = 12
+        versionName = "0.9.0"
         buildConfigField("String", "STEER_VERSION", "\"$steerVersion\"")
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild {
@@ -57,5 +57,7 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$cameraX")
     implementation("androidx.camera:camera-view:$cameraX")
     implementation("com.google.zxing:core:3.5.3")
+    // Same JSON parser for the subscription wire format on Android and the host JVM.
+    implementation("com.google.code.gson:gson:2.13.1")
     testImplementation("junit:junit:4.13.2")
 }

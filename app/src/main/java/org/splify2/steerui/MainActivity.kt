@@ -26,14 +26,6 @@ import java.util.Locale
 class MainActivity : ComponentActivity() {
     private val model by viewModels<MobileModel>()
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
-    private val amnezia = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) model.importAmnezia { applicationContext.readAmnezia(uri) }
-    }
-
-    private fun importFile() {
-        runCatching { amnezia.launch(arrayOf("*/*")) }
-            .onFailure { model.notice("Не удалось открыть выбор файла") }
-    }
     private val export = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) {
         model.xs.finishExport(it)
     }
@@ -50,7 +42,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { Andromeda { SteerApp(model, ::prepareVpn, ::exportProfile, ::importFile) } }
+        setContent { Andromeda { SteerApp(model, ::prepareVpn, ::exportProfile) } }
     }
     override fun onStart() { super.onStart(); model.attach() }
     override fun onStop() { model.detach(); super.onStop() }
@@ -106,7 +98,7 @@ private fun ApplyPill(model: MobileModel) {
 }
 
 @Composable
-private fun SteerApp(model: MobileModel, connect: () -> Unit, export: (Node) -> Unit, importFile: () -> Unit) {
+private fun SteerApp(model: MobileModel, connect: () -> Unit, export: (Node) -> Unit) {
     var page by rememberSaveable { mutableIntStateOf(0) }
     var dns by rememberSaveable { mutableStateOf(false) }
     var notice by remember { mutableStateOf("") }
@@ -141,7 +133,7 @@ private fun SteerApp(model: MobileModel, connect: () -> Unit, export: (Node) -> 
                 model.loadError -> Hint("Не удалось прочитать settings.json. Файл сохранён без изменений")
                 !model.loaded -> Skeleton()
                 page == 0 -> Home(model, connect, { page = 1 }, { page = 2 }, { dns = true })
-                page == 1 -> Nodes(model, importFile)
+                page == 1 -> Nodes(model)
                 page == 2 -> Rules(model, { page = 3 }, { dns = true })
                 page == 3 -> Lists(model) { page = 2 }
                 else -> Journal(model)
@@ -182,6 +174,7 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
         t.ready -> "VPN подключён"
         preparing -> "Обновление списков"
         t.started || m.waiting -> "Подключение…"
+        current?.subscription == true && !m.canConnect -> "VPN отключён"
         profile?.pending == true -> "Ждём одобрения"
         profile?.revoked == true -> "Доступ отозван"
         profile?.invalid == true -> "Профиль недоступен"
@@ -191,6 +184,7 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
         t.started -> "Отключить"
         preparing -> "Отменить"
         current == null -> "Добавить узел"
+        current.subscription && !m.canConnect -> "Открыть подписку"
         current.xs && !m.canConnect -> "Открыть профиль"
         else -> "Подключить"
     }
@@ -209,7 +203,8 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
                 }, verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Heading(current?.title ?: "Узел вне списка")
-                        if (current?.xs == true) Hint("${current.protocol} · ${profile.status(current)}")
+                        if (current?.subscription == true) SubscriptionSummary(m, current)
+                        else if (current?.xs == true) Hint("${current.protocol} · ${profile.status(current)}")
                         else if (current != null) Code("${current.protocol} · ${current.address}")
                     }
                     Glyph(R.drawable.an_right)
@@ -241,7 +236,8 @@ private fun Home(m: MobileModel, connect: () -> Unit, nodes: () -> Unit, rules: 
         }
         if (current?.xs == true) {
             Row(horizontalArrangement = Arrangement.spacedBy(An.inline)) {
-                Button("Профиль", Modifier.weight(1f), Tone.Secondary, R.drawable.an_nodes) { m.xs.open(current) }
+                Button(if (current.subscription) "Подписка" else "Профиль", Modifier.weight(1f),
+                    Tone.Secondary, R.drawable.an_nodes) { m.xs.open(current) }
                 if (t.started && t.terminal == null)
                     Button("Перестроить", Modifier.weight(1f), Tone.Secondary, R.drawable.an_refresh, click = m::rebuild)
             }

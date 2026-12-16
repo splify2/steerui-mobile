@@ -26,7 +26,7 @@ private fun date(seconds: Long) = runCatching {
         .format(Instant.ofEpochSecond(seconds))
 }.getOrDefault("—")
 
-private fun country(code: String): String =
+internal fun country(code: String): String =
     if (code.isEmpty()) "" else Locale.forLanguageTag("und-$code")
         .getDisplayCountry(Locale.forLanguageTag("ru")).ifEmpty { code }
 
@@ -50,7 +50,9 @@ internal fun XSummary(m: MobileModel, node: Node, profile: XProfile?) {
     val title = destination?.label?.ifEmpty { exit } ?: exit
     val until = path?.until?.takeIf { it > 0 } ?: profile?.until ?: 0L
     if (path != null) {
-        if (title.isNotBlank()) {
+        if (node.subscription) {
+            destination?.country?.publicLabel()?.takeIf { it.length == 2 }?.let { Heading(country(it)) }
+        } else if (title.isNotBlank()) {
             Heading(listOf(title, country(destination?.country.orEmpty())).filter { it.isNotBlank() }.joinToString(" · "))
             if (path.entry.isNotEmpty() && path.entry != exit) Code("${path.entry} → $exit")
             else if (exit != title) Code(exit)
@@ -79,6 +81,22 @@ internal fun XSummary(m: MobileModel, node: Node, profile: XProfile?) {
 }
 
 @Composable
+private fun PendingProfile(x: XModel, node: Node) {
+    Heading("Bootstrap · ждём одобрения")
+    Hint("Провайдер должен принять заявку. Ключ уже сохранён")
+    Hint("Проверяем каждые 10 секунд, пока окно открыто")
+    x.errors[node.id]?.let { Label(it, ink = colors.dangerInk) }
+    Button(if (x.checking == node.id) "Проверка…" else "Проверить сейчас",
+        Modifier.fillMaxWidth(), enabled = x.checking.isEmpty()) { x.enroll(node) }
+    LaunchedEffect(node.id) {
+        while (true) {
+            delay(10000)
+            x.enroll(node)
+        }
+    }
+}
+
+@Composable
 internal fun XScreen(m: MobileModel, node: Node, export: (Node) -> Unit) {
     val x = m.xs
     val info = x.profiles[node.id]
@@ -90,7 +108,10 @@ internal fun XScreen(m: MobileModel, node: Node, export: (Node) -> Unit) {
     val error = x.errors[node.id]
     val nodes = info?.nodes.orEmpty()
     val compatible = nodes.filter { it.supports(node.xsTransport) }
-    val countries = compatible.map { it.country }.filter { it.isNotEmpty() }.distinct().sorted()
+    val countries = compatible.map { it.country }.filter { it.isNotEmpty() &&
+        (!node.subscription || it.length == 2 && it.all(Char::isLetter)) }.distinct().sorted()
+    val subscription = m.subscriptions.states[node.id]
+    val allowed = m.subscriptions.allowed(node)
     val close = { x.details = "" }
     var feedback by remember(node.id) { mutableStateOf("") }
     LaunchedEffect(feedback) {
@@ -99,31 +120,36 @@ internal fun XScreen(m: MobileModel, node: Node, export: (Node) -> Unit) {
     var tab by remember(node.id) { mutableStateOf("node") }
     Sheet(node.title, close, "Готово", closeOnly = true, scroll = false, save = close) {
         when {
-            info == null -> Skeleton()
-            info.revoked -> {
+            !node.subscription && info == null -> Skeleton()
+            !node.subscription && info?.revoked == true -> {
                 Label("Доступ отозван", style = type.verdict, ink = colors.dangerInk)
                 Hint(if (active) "Трафик остановлен. Выберите другой профиль или отключите VPN"
                     else "Запросите новое приглашение у провайдера")
             }
-            info.invalid -> {
+            !node.subscription && info?.invalid == true -> {
                 Heading("Профиль недоступен")
                 Hint("Проверьте дату устройства или импортируйте новое приглашение")
             }
-            info.pending -> {
-                Heading("Bootstrap · ждём одобрения")
-                Hint("Провайдер должен принять заявку. Ключ уже сохранён")
-                Hint("Проверяем каждые 10 секунд, пока окно открыто")
-                if (error != null) Label(error, ink = colors.dangerInk)
-                Button(if (x.checking == node.id) "Проверка…" else "Проверить сейчас",
-                    Modifier.fillMaxWidth(), enabled = x.checking.isEmpty()) { x.enroll(node) }
-                LaunchedEffect(node.id) {
-                    while (true) {
-                        delay(10000)
-                        x.enroll(node)
-                    }
-                }
-            }
+            !node.subscription && info?.pending == true -> PendingProfile(x, node)
             else -> LazyColumn(verticalArrangement = Arrangement.spacedBy(An.row)) {
+                if (node.subscription) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(An.row)) {
+                            SubscriptionDetails(m, node)
+                            if (allowed && info?.pending == true) PendingProfile(x, node)
+                            else if (allowed && info != null && !info.usable) Hint(info.status(node))
+                        }
+                    }
+                    val locations = subscription?.info?.nodes.orEmpty()
+                    if (locations.isNotEmpty()) item { Heading("Ноды · ${locations.size}") }
+                    itemsIndexed(locations) { _, location ->
+                        ListRow(location.name, listOf(country(location.country), location.city)
+                            .filter(String::isNotBlank).joinToString(" · "))
+                    }
+                    if (!allowed || info?.usable != true) return@LazyColumn
+                    item { Divider() }
+                }
+                if (info == null) return@LazyColumn
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(An.row)) {
                         Hint("${node.protocol} · ${info.status(node)}")
@@ -139,13 +165,14 @@ internal fun XScreen(m: MobileModel, node: Node, export: (Node) -> Unit) {
                         if (active) {
                             Heading("Путь")
                             if (m.tunnel.terminal != null) {
-                                Hint("Трафик остановлен")
+                                Hint(if (node.subscription) "Переподключите VPN на главном экране"
+                                    else "Трафик остановлен")
                             } else if (path == null || !m.tunnel.ready) {
                                 Hint(if (path?.outage == true) "Повторяем подключение" else "Подключаемся…")
                             } else {
                                 val exit = path.exit.ifBlank { "Хаб" }
                                 val entry = path.entry.ifBlank { exit }
-                                Code(if (entry == exit) exit else "$entry → $exit")
+                                if (!node.subscription) Code(if (entry == exit) exit else "$entry → $exit")
                                 Hint("MTU ${path.mtu} · " + if (path.datagrams) "Поток и датаграммы" else "Поток")
                                 Hint("↑ ${amount(path.tx)} · ↓ ${amount(path.rx)}")
                                 if (path.target > 0) Hint("Целевая скорость · ${rate(path.target)}")
@@ -204,7 +231,7 @@ internal fun XScreen(m: MobileModel, node: Node, export: (Node) -> Unit) {
                             Heading("Выход · ${nodes.size}")
                             ListRow("Авто", "По нагрузке и задержке", selected = node.xsChoice.isEmpty(),
                                 click = { x.choose(node, "") })
-                            if (countries.isNotEmpty())
+                            if (!node.subscription && countries.isNotEmpty())
                                 SegmentedControl(mapOf("node" to "Ноды", "country" to "Страны"), tab) { tab = it }
                             if (nodes.isNotEmpty() && compatible.isEmpty())
                                 Label("Нет нод для этого транспорта", ink = colors.dangerInk)
@@ -213,7 +240,7 @@ internal fun XScreen(m: MobileModel, node: Node, export: (Node) -> Unit) {
                         } else Hint("Для xsteer 1 нужен порт TCP на хабе")
                     }
                 }
-                if (version2 && tab == "country" && countries.isNotEmpty()) {
+                if (version2 && (node.subscription || tab == "country" && countries.isNotEmpty())) {
                     itemsIndexed(countries) { _, code ->
                         ListRow(country(code), "$code · Нод ${compatible.count { it.country == code }}",
                             selected = node.xsChoice == code, click = { x.choose(node, code) })
@@ -243,15 +270,16 @@ internal fun XScreen(m: MobileModel, node: Node, export: (Node) -> Unit) {
                                 (v.name.isNotEmpty() || v.selected)) { x.probe(node, v.name) }
                         }
                     }
-                    if (nodes.isEmpty()) item {
-                        val value = x.measurements[""]
-                        Button("Измерить путь", Modifier.fillMaxWidth(), Tone.Secondary,
-                            enabled = x.measuring.isEmpty()) { x.probe(node, "") }
-                        if (value != null) Hint(if (value.kbps < 0) "Сбой замера"
-                            else "${latency(value.rtt)} · ${rate(value.kbps)}")
-                    }
                 }
-                if (info.usable) item {
+                if (version2 && (nodes.isEmpty() || node.subscription)) item {
+                    val choice = if (node.subscription) node.xsChoice else ""
+                    val value = x.measurements[choice]
+                    Button("Измерить путь", Modifier.fillMaxWidth(), Tone.Secondary,
+                        enabled = x.measuring.isEmpty()) { x.probe(node, choice) }
+                    if (value != null) Hint(if (value.kbps < 0) "Сбой замера"
+                        else "${latency(value.rtt)} · ${rate(value.kbps)}")
+                }
+                if (info.usable && !node.subscription) item {
                     Button("Экспорт профиля", Modifier.fillMaxWidth(), Tone.Secondary) { warnExport = true }
                 }
             }

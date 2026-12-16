@@ -60,6 +60,7 @@ internal class XModel(private val app: Application, private val model: MobileMod
         details = node.id
         measurements.clear()
         load(node)
+        model.subscriptions.refresh(node)
     }
 
     fun load(node: Node) {
@@ -129,7 +130,7 @@ internal class XModel(private val app: Application, private val model: MobileMod
     }
 
     fun enroll(node: Node) {
-        if (checking.isNotEmpty() || profiles[node.id]?.pending != true) return
+        if (checking.isNotEmpty() || profiles[node.id]?.pending != true || !model.subscriptions.allowed(node)) return
         checking = node.id
         scope.launch {
             try {
@@ -193,7 +194,7 @@ internal class XModel(private val app: Application, private val model: MobileMod
     }
 
     fun probe(node: Node, name: String) {
-        if (measuring.isNotEmpty()) return
+        if (measuring.isNotEmpty() || !model.subscriptions.allowed(node)) return
         measuring = name.ifEmpty { "*" }
         scope.launch {
             try {

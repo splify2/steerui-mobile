@@ -29,6 +29,10 @@ public final class ProfileStore {
         return new ProfileStore(dir, id, key, "amnezia", 1024 * 1024);
     }
 
+    public static ProfileStore subscription(File dir, String id, SecretKey key) {
+        return new ProfileStore(dir, id, key, "subscription", 4 * 1024 * 1024);
+    }
+
     private ProfileStore(File dir, String id, SecretKey key, String kind, int limit) {
         if (!id.matches("[0-9a-f]{64}")) throw new IllegalArgumentException();
         this.max = limit;

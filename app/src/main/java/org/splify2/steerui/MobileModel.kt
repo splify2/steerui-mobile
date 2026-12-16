@@ -64,8 +64,11 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
     val latency = mutableStateMapOf<String, Long>()
     val notices = Channel<String>(Channel.UNLIMITED)
     val xs = XModel(app, this, viewModelScope)
+    val subscriptions = SubscriptionModel(app, this, viewModelScope)
     val canConnect get() = config.node?.let { node ->
-        !node.xs || xs.profiles[node.id]?.let { it.usable && it.supports(node) } == true
+        !node.xs || subscriptions.allowed(node) && xs.profiles[node.id]?.let {
+            it.usable && (!node.subscription || it.version == 2) && it.supports(node)
+        } == true
     } == true
     val pending get() = tunnel.started && tunnel.active.isNotEmpty() &&
         (tunnel.terminal != null && canConnect || config.selected != tunnel.active || config.fingerprint != tunnel.policy ||
@@ -98,6 +101,8 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                     xs.errors[tunnel.active] = path.error
                 tunnel.terminal?.let { xs.errors[tunnel.active] = it }
                 if (tunnel.started) {
+                    if (subscriptions.states[tunnel.active]?.restriction(BuildConfig.VERSION_NAME) != null)
+                        config.nodes.find { it.id == tunnel.active }?.let(::blockSubscription)
                     // Keep the last breakdown with the log after :vpn exits.
                     blockedSummary = blockedReasons(s)
                     starting?.cancel()
@@ -111,7 +116,10 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                     }
                 }
                 data.getStringArrayList("log")?.let { logs = it }
-                available = true
+                if (!available) {
+                    available = true
+                    subscriptions.poll()
+                }
                 if (reconnecting && !tunnel.started && !saving) {
                     reconnecting = false
                     start()
@@ -162,6 +170,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
             catalog = withContext(Dispatchers.IO) { readCatalog(app) }
             loaded = true
             settingsReady.complete(true)
+            subscriptions.poll()
             var saved = config
             for ((value, switch, done) in writes) {
                 val ok = withContext(Dispatchers.IO) { runCatching { value.save(app) }.isSuccess }
@@ -169,6 +178,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                     val removed = saved.nodes.filter { old -> old.encrypted && value.nodes.none { it.id == old.id } }
                     for (node in removed) {
                         xs.profiles.remove(node.id)
+                        if (node.subscription) subscriptions.forget(node)
                         withContext(Dispatchers.IO) { runCatching { node.erase(app) } }
                     }
                     val current = value.nodes.find { it.xs && it.id == tunnel.active }
@@ -195,6 +205,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                         config = saved
                         for (node in value.nodes.filter { n -> n.encrypted && saved.nodes.none { it.id == n.id } }) {
                             xs.profiles.remove(node.id)
+                            if (node.subscription) subscriptions.forget(node)
                             withContext(Dispatchers.IO) { runCatching { node.erase(app) } }
                         }
                     }
@@ -213,8 +224,10 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
         bound = app.bindService(Intent(app, TunnelService::class.java).setAction(CONTROL),
             connection, Context.BIND_AUTO_CREATE)
         polling = viewModelScope.launch {
+            var ticks = 0
             while (true) {
                 delay(1000)
+                if (++ticks % 60 == 0) subscriptions.poll()
                 if (tunnel.started || waiting || !available || reconnecting) request(STATUS)
             }
         }
@@ -310,6 +323,7 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
                 }
                 if (next.referenced.any { it.error.isNotEmpty() })
                     notice("Не все списки обновились. Используем сохранённые записи")
+                if (!canConnect) return@launch
                 launching = true
                 launchService()
             } finally {
@@ -338,7 +352,17 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
     fun rebuild() { request(REBUILD) }
     fun refreshProfile() { request(REFRESH) }
 
-    private suspend fun saveAndWait(next: Settings): Boolean {
+    fun blockSubscription(node: Node) {
+        if (tunnel.active != node.id || tunnel.terminal != null) return
+        runCatching {
+            service?.send(Message.obtain(null, BLOCK_SUBSCRIPTION).apply {
+                replyTo = responses
+                data.putString("id", node.id)
+            })
+        }
+    }
+
+    suspend fun saveAndWait(next: Settings): Boolean {
         val done = CompletableDeferred<Boolean>()
         config = next
         saving = true
@@ -400,7 +424,8 @@ internal class MobileModel(private val app: Application) : AndroidViewModel(app)
         importing = true
         viewModelScope.launch {
             try {
-                val found = withContext(Dispatchers.IO) { importNodes(text, url) }
+                val body = if (url.isSteerSubscription()) subscriptions.importUrl(url) ?: return@launch else null
+                val found = withContext(Dispatchers.IO) { importNodes(text, url, body) }
                 if (found.isEmpty()) {
                     notice("Подходящих ссылок нет. Нужен список ссылок или Base64.")
                     return@launch

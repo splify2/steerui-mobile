@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Обычные подписки бывают и по http, поэтому открытый трафик разрешён, как раньше.
+     debug-overrides действуют только в отладочной сборке: она доверяет сертификатам,
+     установленным пользователем, — для стенда подписки с собственным CA. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system"/>
+        </trust-anchors>
+    </base-config>
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="user"/>
+        </trust-anchors>
+    </debug-overrides>
+</network-security-config>
