@@ -123,7 +123,7 @@ private fun SteerApp(model: MobileModel, connect: () -> Unit, export: (Node) -> 
                 horizontalArrangement = Arrangement.spacedBy(An.inline),
                 verticalAlignment = Alignment.CenterVertically) {
                 Label(if (page == 0) "SteerUI" else tabs[page].first, Modifier.weight(1f), type.title)
-                if (page == 0) Badge("Steer 2.7.0 RC") else {
+                if (page == 0) Badge("Steer ${BuildConfig.STEER_VERSION}") else {
                     val t = model.tunnel
                     StatusDot(t.ready, t.started && t.terminal == null || model.waiting)
                     Hint(when {

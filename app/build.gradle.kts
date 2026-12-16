@@ -4,6 +4,7 @@ plugins {
 }
 
 val archives = providers.gradleProperty("steerArchives").orNull
+val steerVersion = rootProject.file("steer/VERSION").readText().trim()
 
 android {
     namespace = "org.splify2.steerui"
@@ -13,8 +14,9 @@ android {
         applicationId = "org.splify2.steerui"
         minSdk = 29
         targetSdk = 34
-        versionCode = 8
-        versionName = "0.8"
+        versionCode = 9
+        versionName = "0.8.1"
+        buildConfigField("String", "STEER_VERSION", "\"$steerVersion\"")
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild {
             cmake {
@@ -30,7 +32,10 @@ android {
             version = "3.22.1"
         }
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
